@@ -243,7 +243,7 @@ cd android
 
 枫连反馈计划：欢迎任何形式的反馈与贡献。
 
-- **问题反馈**：在仓库 Issues 中提交，附上两端版本号、系统版本、复现步骤，以及相关日志（手机端 `cast-log.txt`、电脑端 `%APPDATA%\fengli-desktop\cast-stats.log`）。
+- **问题反馈**：在仓库 Issues 中或于微信公众号Maple802171置顶文档公布方式，或于X账号Maple_802171私信留言提交，附上两端版本号、系统版本、复现步骤，以及相关日志（手机端 `cast-log.txt`、电脑端 `%APPDATA%\fengli-desktop\cast-stats.log`）。
 - **功能建议**：在 Discussions 中发起讨论，先对齐思路再动手实现。
 - **代码贡献**：提交 Pull Request 前请确保 `npm run typecheck` 与 `npm run test`（Windows）、`./gradlew testDebugUnitTest`（Android）通过。
 - **安全问题**：请勿公开提交安全漏洞，优先通过私下渠道联系维护者。
