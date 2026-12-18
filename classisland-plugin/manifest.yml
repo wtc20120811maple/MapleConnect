@@ -1,0 +1,9 @@
+id: tech.fengli.classisland
+name: 枫连
+description: 在 ClassIsland 主界面显示枫连连接码与连接状态（两个独立组件）。
+entranceAssembly: "FengliClassIsland.dll"
+version: 0.1.1.0
+apiVersion: 2.0.0.0
+author: Fengli
+icon: icon.png
+readme: README.md

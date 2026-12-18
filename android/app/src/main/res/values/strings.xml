@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">枫连</string>
+    <string name="cast_channel_name">投屏服务</string>
+    <string name="cast_channel_desc">手机屏幕正在投屏到电脑时的常驻通知</string>
+    <string name="cast_notification_title">枫连正在投屏</string>
+    <string name="cast_notification_text">屏幕内容正在发送到电脑</string>
+    <string name="cast_notification_stop">停止投屏</string>
+    <string name="accessibility_desc">允许电脑在投屏时远程操控本机：点击、滑动与返回/主页等操作。仅在你信任的电脑连接时使用。</string>
+</resources>

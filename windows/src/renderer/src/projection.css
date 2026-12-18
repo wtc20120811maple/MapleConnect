@@ -1,0 +1,403 @@
+:root {
+  --fg: #e9f0e9;
+  --muted: #9fb2a5;
+  --accent: #a8d5b5;
+  --chip-bg: rgba(16, 22, 17, 0.62);
+  font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #0b0f0c;
+  color: var(--fg);
+  overflow: hidden;
+  user-select: none;
+}
+
+.proj {
+  position: relative;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.proj .proj-view {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #0b0f0c;
+  touch-action: none;
+}
+
+.proj.hide-ui {
+  cursor: none;
+}
+
+.proj.tool-active,
+.proj.tool-active .proj-view {
+  cursor: crosshair;
+}
+
+.proj-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px 26px;
+  background: linear-gradient(rgba(8, 12, 9, 0.72), transparent);
+  font-size: 12.5px;
+  transition: opacity 0.25s;
+  pointer-events: none;
+  min-width: 0;
+}
+
+.proj.hide-ui .proj-top,
+.proj.hide-ui .proj-controls {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 右侧「工具」把手始终保留：触控场景没有鼠标移动唤出 UI，必须让侧边栏入口一直可点 */
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #8fd694;
+  box-shadow: 0 0 0 4px rgba(143, 214, 148, 0.18);
+  animation: breathe 2s ease-in-out infinite;
+}
+
+@keyframes breathe {
+  50% {
+    box-shadow: 0 0 0 7px rgba(143, 214, 148, 0.08);
+  }
+}
+
+.live-dot {
+  flex: none;
+}
+
+.proj-title {
+  flex: none;
+  font-weight: 600;
+}
+
+.proj-stats {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.proj-controls {
+  position: absolute;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 10px;
+  width: max-content;
+  max-width: calc(100% - 16px);
+  white-space: nowrap;
+  padding: 8px;
+  border-radius: 999px;
+  background: var(--chip-bg);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
+  transition: opacity 0.25s;
+}
+
+.proj-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.proj-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+.proj-btn.stop {
+  background: rgba(217, 108, 74, 0.22);
+  color: #ffb59e;
+}
+.proj-btn.stop:hover {
+  background: rgba(217, 108, 74, 0.32);
+}
+
+.proj-waiting {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.pulse {
+  width: 64px;
+  height: 64px;
+  border-radius: 22px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: rgba(168, 213, 181, 0.1);
+  margin-bottom: 6px;
+  animation: pulse 2.2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% {
+    transform: scale(1.06);
+    background: rgba(168, 213, 181, 0.16);
+  }
+}
+
+.wait-title {
+  font-size: 15px;
+  font-weight: 600;
+  max-width: 78%;
+  text-align: center;
+}
+
+.wait-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* 标注工具侧边栏：默认收起为右侧竖向把手，展开后悬浮在画面上，不挤压投屏内容 */
+.proj-side {
+  position: absolute;
+  top: 76px;
+  right: 12px;
+  bottom: 92px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.proj-side-panel {
+  pointer-events: auto;
+  box-sizing: border-box;
+  width: 188px;
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px;
+  border-radius: 18px;
+  border: 1px solid rgba(168, 213, 181, 0.16);
+  background: rgba(16, 22, 17, 0.86);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.48);
+  scrollbar-width: thin;
+  scrollbar-color: rgba(168, 213, 181, 0.35) transparent;
+  animation: projSideIn 0.16s ease-out;
+}
+
+@keyframes projSideIn {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.proj-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 8px;
+}
+
+.proj-side-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.proj-side-close {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--fg);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.proj-side-close:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.proj-tool-grid,
+.proj-action-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.proj-side-sep {
+  height: 1px;
+  margin: 10px 2px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.proj-tool-btn,
+.proj-side-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.15s, color 0.15s;
+}
+.proj-side-btn {
+  font-size: 12.5px;
+}
+
+.proj-tool-btn:hover,
+.proj-tool-btn:focus-visible,
+.proj-side-btn:hover,
+.proj-side-btn:focus-visible,
+.proj-side-toggle:hover,
+.proj-side-toggle:focus-visible {
+  background: rgba(255, 255, 255, 0.16);
+  outline: none;
+}
+
+.proj-tool-btn.active,
+.proj-tool-btn.active:hover,
+.proj-side-btn.active,
+.proj-side-btn.active:hover {
+  background: var(--accent);
+  color: #08130c;
+  box-shadow: 0 0 0 1px rgba(168, 213, 181, 0.35);
+}
+
+.proj-color-dot {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.28);
+}
+
+.proj-side-toggle {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  box-sizing: border-box;
+  width: 50px;
+  min-height: 68px;
+  padding: 8px 0;
+  border: none;
+  border-radius: 16px;
+  background: rgba(16, 22, 17, 0.76);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+  transition: background 0.15s, color 0.15s;
+}
+.proj-side-toggle.open {
+  background: var(--accent);
+  color: #08130c;
+}
+.proj-side-toggle.open:hover {
+  background: var(--accent);
+}
+
+.proj-btn.active {
+  background: var(--accent);
+  color: #08130c;
+}
+
+@media (max-width: 420px) {
+  .proj-side {
+    right: 8px;
+    gap: 6px;
+  }
+  .proj-side-panel {
+    width: 180px;
+    padding: 9px;
+  }
+  .proj-side-toggle {
+    width: 46px;
+  }
+}
+.proj-ripple {
+  width: 26px;
+  height: 26px;
+  border: 3px solid rgba(168, 213, 181, 0.95);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  animation: projRipple 0.6s ease-out forwards;
+}
+@keyframes projRipple {
+  from {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) scale(0.4);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(2.4);
+  }
+}
