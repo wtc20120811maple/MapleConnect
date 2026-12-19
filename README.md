@@ -1,8 +1,4 @@
-<<<<<<< Updated upstream
-# 枫连（MapleConnect）v0.1
-=======
 ![MapleConnect 枫连 横幅](assets/banner.png)
->>>>>>> Stashed changes
 
 # MapleConnect｜枫连
 
