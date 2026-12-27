@@ -72,7 +72,7 @@ class PermGuard {
      */
     fun applyUpdate(msg: JSONObject): Boolean {
         val arr = msg.optJSONArray("perm") ?: return false
-        val next = Capability.parse(arr)
+        val next = Capabilities.effective(Capability.parse(arr))
         val newGrantId = msg.optString("grantId").takeIf { it.isNotEmpty() } ?: grantId
         val changed = next != granted || newGrantId != grantId
         granted = next

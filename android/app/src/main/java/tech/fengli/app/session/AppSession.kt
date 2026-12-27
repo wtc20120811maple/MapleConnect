@@ -1295,19 +1295,7 @@ class AppSession(private val app: Application) {
         if (now - lastSenderStatsAt < 2000L) return
         if (!allowedBySession(Capability.SCREEN_CAST)) return
         lastSenderStatsAt = now
-        val msg = JSONObject()
-            .put("t", "sender.stats")
-            .put("castId", castId)
-            .put("fps", stats.fps)
-            .put("kbps", stats.kbps)
-            .put("targetKbps", stats.targetKbps)
-            .put("scalePercent", stats.scalePercent)
-            .put("encoder", stats.encoderName)
-            .put("hardware", stats.hardware)
-            .put("fragSent", stats.fragSent)
-            .put("framesSent", stats.framesSent)
-        if (stats.encodeMs >= 0) msg.put("encodeMs", stats.encodeMs)
-        control.send(msg)
+        control.send(CastSender.statsMessage(castId, stats))
     }
 
     /**

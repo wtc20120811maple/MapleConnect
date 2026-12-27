@@ -188,6 +188,75 @@ enum class PairFailReason(val wire: String, val label: String) {
 }
 
 /**
+ * hello.ok / pair.result 中电脑下发的会话元数据（协议 §3.9）。
+ *
+ * Windows 端字段名为 `sessionInfo`；早期实现与设计稿示例曾写作 `session`，这里优先读取
+ * `sessionInfo`，缺失时回退到 `session`，两者都没有则按旧电脑处理（权限全权）。
+ */
+data class SessionMeta(
+    val perm: PermSet,
+    val permRequested: PermSet,
+    val grantId: String?,
+    val codeId: String?,
+    val expiresAt: Long?,
+    val warnReason: String?,
+    val warnMessage: String?,
+    val hostCaps: Set<String>,
+    /** 实际读取到的字段名：sessionInfo / session / none，仅用于日志与回归测试 */
+    val source: String
+) {
+    val limited: Boolean get() = !perm.containsAll(Capabilities.IMPLEMENTED)
+}
+
+object SessionInfo {
+    const val FIELD = "sessionInfo"
+    const val LEGACY_FIELD = "session"
+
+    fun parse(msg: JSONObject): SessionMeta {
+        val modern = msg.optJSONObject(FIELD)
+        val legacy = if (modern == null) msg.optJSONObject(LEGACY_FIELD) else null
+        val obj = modern ?: legacy
+        val source = when {
+            modern != null -> FIELD
+            legacy != null -> LEGACY_FIELD
+            else -> "none"
+        }
+        val permArray = obj?.optJSONArray("perm")
+        val perm = if (permArray == null) {
+            Capabilities.IMPLEMENTED.toSet()
+        } else {
+            // §3.1：预留能力（clipboard/cli）即使被下发也永不生效
+            Capabilities.effective(Capability.parse(permArray))
+        }
+        val requested = obj?.optJSONArray("permRequested")?.let { Capability.parse(it) } ?: perm
+        val warn = msg.optJSONObject("warn") ?: obj?.optJSONObject("warn")
+        val hostCaps = LinkedHashSet<String>()
+        msg.optJSONArray("hostCaps")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i).takeIf { it.isNotEmpty() }?.let(hostCaps::add)
+            }
+        }
+        return SessionMeta(
+            perm = perm,
+            permRequested = requested,
+            grantId = obj?.optString("grantId")?.takeIf { it.isNotEmpty() },
+            codeId = obj?.optString("codeId")?.takeIf { it.isNotEmpty() },
+            expiresAt = obj?.opt("expiresAt").let { value ->
+                when (value) {
+                    is Number -> value.toLong()
+                    is String -> value.toLongOrNull()
+                    else -> null
+                }
+            },
+            warnReason = warn?.optString("reason")?.takeIf { it.isNotEmpty() },
+            warnMessage = warn?.optString("message")?.takeIf { it.isNotEmpty() },
+            hostCaps = hostCaps,
+            source = source
+        )
+    }
+}
+
+/**
  * 一次连接尝试的记录（协议 §3.7 的 Android 请求方视角）。
  * 不保存连接码本身，也不保存会话密钥；host 仅在本地保存，导出诊断时掩码。
  */

@@ -715,8 +715,30 @@ class CastSender(
         return point
     }
 
-    private companion object {
-        const val CONTROL_THREAD_NAME = "FengliCastCtl"
+    companion object {
+        private const val CONTROL_THREAD_NAME = "FengliCastCtl"
+
+        /**
+         * 构造 `sender.stats` 报文（协议 §3.9/§10）。电脑端用 resends/nacksReceived 计算
+         * UDP 重传指标；encodeMs 无采样时不写，电脑端显示「不可用」。
+         */
+        fun statsMessage(castId: String, stats: SenderStats): org.json.JSONObject {
+            val msg = org.json.JSONObject()
+                .put("t", "sender.stats")
+                .put("castId", castId)
+                .put("fps", stats.fps)
+                .put("kbps", stats.kbps)
+                .put("targetKbps", stats.targetKbps)
+                .put("scalePercent", stats.scalePercent)
+                .put("encoder", stats.encoderName)
+                .put("hardware", stats.hardware)
+                .put("fragSent", stats.fragSent)
+                .put("framesSent", stats.framesSent)
+                .put("resends", stats.resends)
+                .put("nacksReceived", stats.nacksReceived)
+            if (stats.encodeMs >= 0) msg.put("encodeMs", stats.encodeMs)
+            return msg
+        }
     }
 
 }

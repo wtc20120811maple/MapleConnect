@@ -41,6 +41,8 @@ data class PcSession(
     val codeId: String? = null,
     /** 电脑下发的权限提示（session.warn.message） */
     val permWarn: String? = null,
+    /** 授权到期时间（毫秒时间戳），null 表示不过期 */
+    val expiresAt: Long? = null,
     /** 连接耗时：connect() → session ready（毫秒） */
     val connectMs: Long = 0L
 )
@@ -395,23 +397,10 @@ class ControlClient(
         outSeq = 0
         ready = true
 
-        // 协议 §3.9：hostCaps / session.perm / session.warn 全部为可选字段。
-        // 缺失 session.perm（旧电脑）时按 IMPLEMENTED 全权处理，不回退为全禁。
-        val hostCaps = HashSet<String>()
-        msg.optJSONArray("hostCaps")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val cap = arr.optString(i)
-                if (cap.isNotEmpty()) hostCaps.add(cap)
-            }
-        }
-        val sessionObj = msg.optJSONObject("session")
-        val permArray = sessionObj?.optJSONArray("perm")
-        val perm = if (permArray == null) Capabilities.IMPLEMENTED.toSet() else Capability.parse(permArray)
-        val requestedArray = sessionObj?.optJSONArray("permRequested")
-        val requested = if (requestedArray == null) perm else Capability.parse(requestedArray)
-        val grantId = sessionObj?.optString("grantId")?.takeIf { it.isNotEmpty() }
-        val codeId = sessionObj?.optString("codeId")?.takeIf { it.isNotEmpty() }
-        val warn = msg.optJSONObject("warn")?.optString("message")?.takeIf { it.isNotEmpty() }
+        // 协议 §3.9：hostCaps / sessionInfo.perm / warn 全部为可选字段。
+        // Windows 实际下发 `sessionInfo`（设计稿示例曾写作 `session`），两者都兼容；
+        // 缺失 perm（旧电脑）时按 IMPLEMENTED 全权处理，不回退为全禁。
+        val meta = SessionInfo.parse(msg)
         val connectMs = if (connectStartedAt > 0) {
             (System.currentTimeMillis() - connectStartedAt).coerceAtLeast(0)
         } else {
@@ -429,12 +418,13 @@ class ControlClient(
             dataPort = msg.optInt("dataPort", 47653),
             // true = 命中已有绑定并重连；false = 本次通过 6 位连接码新配对
             trusted = flow == TrustFlow.RECONNECT,
-            hostCaps = hostCaps,
-            perm = perm,
-            permRequested = requested,
-            grantId = grantId,
-            codeId = codeId,
-            permWarn = warn,
+            hostCaps = meta.hostCaps,
+            perm = meta.perm,
+            permRequested = meta.permRequested,
+            grantId = meta.grantId,
+            codeId = meta.codeId,
+            permWarn = meta.warnMessage,
+            expiresAt = meta.expiresAt,
             connectMs = connectMs
         )
         pc = sess
