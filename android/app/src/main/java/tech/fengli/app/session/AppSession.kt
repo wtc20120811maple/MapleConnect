@@ -1605,9 +1605,22 @@ class AppSession(private val app: Application) {
             "annotate.stroke", "annotate.clear" -> handleAnnotation(msg)
             // 电脑端「恢复画质」入口（协议 §5.4）：与手机本地按钮执行同一逻辑
             "cast.abr_restore" -> handleAbrRestore(msg)
-            "session.kick" -> control.disconnect(msg.optString("reason", "电脑已断开连接"))
+            "session.kick" -> handleSessionKick(msg)
             else -> {}
         }
+    }
+
+    /**
+     * 电脑主动断开（协议 §3.9 扩展）：`code` 区分临时授权撤销 / 连接码作废 / 安全校验失败，
+     * 旧电脑只给 `reason` 时沿用原文案兜底。
+     */
+    private fun handleSessionKick(msg: JSONObject) {
+        val code = msg.optString("code").takeIf { it.isNotEmpty() }
+        val reason = msg.optString("reason").takeIf { it.isNotEmpty() }
+        val text = KickNotice.reason(code, reason)
+        val classified = KickNotice.disconnectReason(code, reason)
+        Diag.warn("会话被电脑断开 code=${code ?: "-"} reason=${reason ?: "-"} → ${classified.wire}")
+        control.disconnect(text)
     }
 
     private fun handleAbrRestore(msg: JSONObject) {

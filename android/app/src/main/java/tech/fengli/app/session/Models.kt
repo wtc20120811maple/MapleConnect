@@ -192,18 +192,52 @@ enum class DisconnectReason(val wire: String, val label: String) {
             val text = message ?: return UNKNOWN
             return when {
                 text.isEmpty() -> UNKNOWN
-                text.contains("被电脑") || text.contains("移出") -> KICK
-                (text.startsWith("电脑") || text.contains("对方")) && text.contains("断开") -> PEER
-                text.contains("已断开连接") || text.contains("已停止") || text.contains("已取消") -> USER
+                text.contains("移出") -> KICK
                 text.contains("授权") || text.contains("权限") -> PERM_REVOKED
                 text.contains("连接码") || text.contains("配对码") -> CODE_REVOKED
                 text.contains("身份") || text.contains("签名") || text.contains("安全") -> SECURITY_VIOLATION
                 text.contains("超时") -> TIMEOUT
                 text.contains("网络") || text.contains("连接失败") || text.contains("不可达") -> NETWORK
+                (text.startsWith("电脑") || text.contains("对方")) && text.contains("断开") -> PEER
+                text.contains("已断开连接") || text.contains("已停止") || text.contains("已取消") -> USER
                 else -> PEER
             }
         }
+
+        /** `session.kick.code`（§3.9 扩展：perm_revoked / code_revoked / security_violation）优先 */
+        fun fromKick(code: String?, message: String?): DisconnectReason = when (code?.trim()) {
+            "perm_revoked" -> PERM_REVOKED
+            "code_revoked" -> CODE_REVOKED
+            "security_violation" -> SECURITY_VIOLATION
+            else -> fromMessage(message)
+        }
     }
+}
+
+/**
+ * `session.kick` 的提示文案（协议 §3.9）。
+ *
+ * 新电脑在 `code` 中给出结构化断开原因，这里映射为能指导用户下一步操作的中文提示；
+ * 旧电脑只下发 `reason` 时原样保留，保持既有文案；两者都没有时用通用兜底文案。
+ */
+object KickNotice {
+    const val DEFAULT = "电脑已断开连接"
+
+    fun reason(code: String?, reason: String?): String {
+        val fallback = reason?.takeIf { it.isNotBlank() } ?: DEFAULT
+        return when (code?.trim()) {
+            "perm_revoked" ->
+                "电脑已撤销本机的临时授权，本次连接已断开。如需继续使用，请让电脑重新生成受限连接码后再配对。"
+            "code_revoked" ->
+                "本次连接使用的连接码已被电脑作废，请向电脑重新申请连接码后配对。"
+            "security_violation" ->
+                "电脑判定本次连接没有通过安全校验（设备身份或消息签名异常），已断开。请确认两端均为最新版本、设备绑定未被篡改后重试。"
+            else -> fallback
+        }
+    }
+
+    fun disconnectReason(code: String?, reason: String?): DisconnectReason =
+        DisconnectReason.fromKick(code, reason)
 }
 
 /** 连接记录（最近 20 条展示用） */
