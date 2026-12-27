@@ -1,32 +1,60 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import {
   app,
   BrowserWindow,
+  clipboard,
   desktopCapturer,
   dialog,
   globalShortcut,
   ipcMain,
   Notification,
   safeStorage,
+  screen,
   shell,
   Tray,
   Menu,
   nativeImage
 } from 'electron'
 import type { AppState, CastSignalPayload, DialogResponse, Settings, SnackbarMessage } from '@shared/types'
+import type {
+  AccessRecord,
+  BindingRule,
+  BridgeCodeState,
+  Capability,
+  CodeTtlMode,
+  CodeView,
+  PermissionPreset
+} from '@shared/accessTypes'
+import type { QualitySample } from '@shared/qualityTypes'
 import { validateTurnConfig } from '@shared/turn'
+import { AccessStore } from './accessStore'
 import { CastManager } from './cast'
 import { ClassService } from './classService'
 import { ControlServer } from './controlServer'
 import { identityFromPrivate, generateIdentity, type IdentityKeyPair } from './crypto'
+import {
+  buildDiagnostics,
+  classifyNetwork,
+  diagFileName,
+  uploadDiagnostics,
+  type DiagSession,
+  type DiagnosisInput,
+  type DiagnosticsResult
+} from './diagnostics'
 import { DialogService } from './dialogs'
 import { inputInjector } from './inputInjector'
 import { LocalBridge } from './localBridge'
+import { LogSink } from './logSink'
 import { MdnsPublisher } from './mdns'
+import { listInterfaces, peerSubnet, resolveRoute } from './netInfo'
 import { PairingCodeManager } from './pairing'
-import { SessionGuard, type SecurityAlert } from './sessionGuard'
+import { effectiveCapabilities, normalizeRequested } from './permissions'
+import { buildQualitySample, QualityStore } from './quality'
+import { redactPath, maskDeviceName } from './redact'
+import { SessionGuard, type LocalAction, type LocalContext, type SecurityAlert } from './sessionGuard'
 import { Store } from './store'
 import { TransferManager } from './transferManager'
 import { createMainWindow } from './windows'
@@ -63,12 +91,18 @@ export class Controller {
   control: ControlServer
   transfers: TransferManager
   cast: CastManager
-  /** 会话指令统一鉴权中间层：任务绑定表 + 归属校验 + 安全告警 */
+  /** 会话指令统一鉴权中间层：任务绑定表 + 归属校验 + 能力校验 + 安全告警 */
   guard: SessionGuard
   bridge: LocalBridge
   mdns: MdnsPublisher
   classService: ClassService
   dialogs: DialogService
+  /** 访问控制持久化（连接码 / 授权 / 审计记录） */
+  access: AccessStore
+  /** 质量样本环形缓冲 + 最近 3 次会话摘要 */
+  quality: QualityStore
+  /** 带轮转与脱敏的日志写入器 */
+  logs: LogSink
   mainWindow: BrowserWindow | null = null
   tray: Tray | null = null
   quitting = false
@@ -80,11 +114,40 @@ export class Controller {
   private netWarnAt = 0
   private captureWarnAt = 0
   private captureLowTicks = 0
+  /** 每设备会话统计（连接耗时 / 重连 / 断开原因） */
+  private sessionStats = new Map<
+    string,
+    {
+      connectAt: number
+      reconnects: number
+      connectMs: number | null
+      firstFrameAt: number | null
+      disconnectReason?: string
+      name: string
+      platform: string
+    }
+  >()
+  private lastQuality: QualitySample | null = null
+  private senderStats: Record<string, unknown> | null = null
+  private lastDiagSummary = ''
+  private lastDiagZip: Buffer | null = null
 
   constructor() {
     this.store = new Store(app.getPath('userData'))
+    this.logs = new LogSink(app.getPath('userData'), this.store.settings.logMaxMb)
+    const canEncrypt = safeStorage.isEncryptionAvailable()
+    this.access = new AccessStore(
+      app.getPath('userData'),
+      canEncrypt
+        ? {
+            encrypt: (plain) => safeStorage.encryptString(plain).toString('base64'),
+            decrypt: (cipher) => safeStorage.decryptString(Buffer.from(cipher, 'base64'))
+          }
+        : {}
+    )
+    this.quality = new QualityStore(app.getPath('userData'))
     this.identity = this.loadIdentity()
-    this.pairing = new PairingCodeManager()
+    this.pairing = new PairingCodeManager(this.access, { defaultTtlMode: this.store.settings.codeDefaultTtl })
     this.bridge = new LocalBridge()
     this.mdns = new MdnsPublisher()
     this.classService = new ClassService(
@@ -96,11 +159,11 @@ export class Controller {
       () => this.mainWindow,
       () => this.showMainWindow()
     )
-    this.control = new ControlServer(this.identity, this.pairing, this.store)
+    this.control = new ControlServer(this.identity, this.pairing, this.store, this.access)
     // 【安全校验点】鉴权中间层必须先于两个任务管理器创建，任务建立时就要写入绑定
     this.guard = new SessionGuard(this.control)
     this.transfers = new TransferManager(this.control, this.store, this.guard)
-    this.cast = new CastManager(this.control, this.dialogs, this.store, this.guard)
+    this.cast = new CastManager(this.control, this.dialogs, this.store, this.guard, this.logs)
   }
 
   private loadIdentity(): IdentityKeyPair {
@@ -180,19 +243,23 @@ export class Controller {
 
     this.mdns.start(this.store.settings.deviceName)
 
+    for (const notice of this.access.notices) this.emitLog('warn', notice)
+
     try {
       await this.bridge.start({
-        getStatus: () => ({
-          clientRunning: true,
-          componentEnabled: this.store.settings.classIslandEnabled,
-          connectedDevices: this.control.peersReady().length,
-          pairingCode: this.store.settings.classIslandEnabled ? this.pairing.current().code : null,
-          expiresAt: this.store.settings.classIslandEnabled
-            ? new Date(this.pairing.current().expiresAt).toISOString()
-            : null,
-          deviceName: this.store.settings.deviceName
-        }),
-        refreshCode: () => this.pairing.rotate()
+        getStatus: () => this.bridgeStatus(),
+        refreshCode: () => this.pairing.rotate(),
+        getRecords: (limit) =>
+          this.access.listRecords(limit).map((r) => ({
+            auditId: r.auditId,
+            codeId: r.codeId,
+            deviceNameMasked: maskDeviceName(r.deviceName),
+            platform: r.platform,
+            netType: r.netType,
+            result: r.result,
+            failReason: r.failReason,
+            at: r.finishedAt ?? r.startedAt
+          }))
       })
       this.emitLog('info', `LocalBridge 已启动于 127.0.0.1:${this.bridgeConfigPort()}`)
     } catch (e) {
@@ -221,8 +288,74 @@ export class Controller {
     }
   }
 
+  /** LocalBridge v2 状态：六态 + 权限摘要 + 最近失败，供 ClassIsland 插件只读消费 */
+  private bridgeStatus(): import('./localBridge').BridgeStatus {
+    const enabled = this.store.settings.classIslandEnabled
+    const primary = this.pairing.list(1)[0]
+    const last = this.pairing.lastAttempt()
+    const state = this.deriveCodeState(primary, last)
+    const info = enabled ? this.pairing.current() : { code: '', expiresAt: 0 }
+    const ready = this.control.peersReady()[0]
+    return {
+      clientRunning: true,
+      componentEnabled: enabled,
+      connectedDevices: this.control.peersReady().length,
+      pairingCode:
+        enabled && (state === 'pending' || state === 'binding_mismatch' || state === 'failed')
+          ? info.code
+          : null,
+      expiresAt: enabled ? new Date(info.expiresAt).toISOString() : null,
+      deviceName: this.store.settings.deviceName,
+      bridgeVersion: 2,
+      codeState: enabled ? state : 'disabled',
+      codeHint: '••••••',
+      codeExpiresAt: enabled ? new Date(info.expiresAt).toISOString() : null,
+      activeCodes: this.pairing.activeCount(),
+      lastPairResult: last
+        ? {
+            result: last.result,
+            at: new Date(last.at).toISOString(),
+            deviceNameMasked: maskDeviceName(last.deviceName),
+            failReason: last.failReason
+          }
+        : null,
+      permSummary: ready?.perm ? [...ready.perm] : primary?.permEffective ?? []
+    }
+  }
+
+  private deriveCodeState(
+    primary: CodeView | undefined,
+    last: { result: string; at: number } | null
+  ): BridgeCodeState {
+    // 只把操作员可处理的失败提升为状态，普通输错码不隐藏当前可用码
+    const actionable =
+      last?.result === 'binding_mismatch' || last?.result === 'rate_limited' || last?.result === 'locked'
+    if (actionable && last && Date.now() - last.at < 5 * 60_000) {
+      if (last.result === 'binding_mismatch') return 'binding_mismatch'
+      if (!primary || primary.state === 'pending' || primary.state === 'claiming') return 'failed'
+    }
+    if (!primary) return 'none'
+    switch (primary.state) {
+      case 'pending':
+      case 'claiming':
+        return 'pending'
+      case 'used':
+        return 'used'
+      case 'expired':
+        return 'expired'
+      case 'revoked':
+        return 'revoked'
+      default:
+        return 'none'
+    }
+  }
+
   private wireServices(): void {
     this.pairing.on('rotated', () => {
+      this.broadcastState()
+      this.bridge.pushStatus()
+    })
+    this.pairing.on('codes-changed', () => {
       this.broadcastState()
       this.bridge.pushStatus()
     })
@@ -236,6 +369,17 @@ export class Controller {
       this.snackbar(message, tone as 'info' | 'warn' | 'error' | 'success')
     })
     this.control.on('peer-ready', (peer) => {
+      if (peer.deviceId) {
+        const prev = this.sessionStats.get(peer.deviceId)
+        this.sessionStats.set(peer.deviceId, {
+          connectAt: peer.connectAt,
+          reconnects: prev ? prev.reconnects + 1 : 0,
+          connectMs: null,
+          firstFrameAt: null,
+          name: peer.name ?? '手机',
+          platform: peer.platform ?? 'android'
+        })
+      }
       this.broadcastState()
       this.bridge.pushStatus()
       this.refreshTrayMenu()
@@ -245,6 +389,9 @@ export class Controller {
     })
     this.control.on('peer-disconnected', ({ deviceId }) => {
       if (deviceId) {
+        const st = this.sessionStats.get(deviceId)
+        if (st && !st.disconnectReason) st.disconnectReason = 'peer_closed'
+        this.quality.finalize(deviceId)
         this.cast.onDeviceDisconnected(deviceId)
         this.transfers.failByDevice(deviceId)
       }
@@ -260,6 +407,7 @@ export class Controller {
       this.snackbar(`投屏已停止：${reason}`, 'info')
     })
     this.cast.on('log', (level: string, message: string) => this.emitLog(level, message))
+    this.cast.on('stats', (p: import('./cast').CastStatsEvent) => this.handleCastStats(p))
     this.transfers.on('log', (level: string, message: string) => this.emitLog(level, message))
     // 【安全校验点】鉴权失败的安全告警统一落到日志；达到阈值时 guard 内部已断开来源连接
     this.guard.on('security-alert', (alert: SecurityAlert) => {
@@ -319,6 +467,10 @@ export class Controller {
         break
       case 'session.kick':
         break
+      case 'sender.stats':
+        // 发送端遥测：仅用于质量面板的编码耗时/目标码率/分片计数
+        this.senderStats = msg
+        break
       default:
         break
     }
@@ -351,7 +503,10 @@ export class Controller {
       cast: this.cast.active,
       transfers: this.store.transfers.slice(0, 30),
       settings: this.store.settings,
-      mdnsRunning: this.mdns.isRunning()
+      mdnsRunning: this.mdns.isRunning(),
+      pairingCodes: this.pairing.list(20),
+      accessRecords: this.access.listRecords(30),
+      quality: this.cast.active ? this.lastQuality : null
     }
   }
 
@@ -446,6 +601,309 @@ export class Controller {
     if (!result.ok) this.snackbar(result.message ?? '发送失败', 'error')
   }
 
+  // ---------------- v0.3：本地鉴权 / 质量 / 诊断 ----------------
+
+  private localContext(e: Electron.IpcMainInvokeEvent): LocalContext {
+    const win = this.mainWindow
+    const alive = Boolean(win && !win.isDestroyed())
+    const isMainWindow = alive && e.sender.id === win!.webContents.id
+    const isTopFrame = isMainWindow && e.senderFrame === win!.webContents.mainFrame
+    return {
+      webContentsId: e.sender.id,
+      frameUrl: e.senderFrame?.url ?? '',
+      isMainWindow,
+      isTopFrame,
+      devToolsOpened: alive ? win!.webContents.isDevToolsOpened() : false,
+      managed: this.classService.getState().managed
+    }
+  }
+
+  /**
+   * 【安全校验点】所有 v0.3 本地特权 IPC 的统一入口。
+   * 未通过鉴权的调用不产生任何副作用；DevTools 打开时敏感操作需二次确认。
+   */
+  private async guardLocal(
+    e: Electron.IpcMainInvokeEvent,
+    action: LocalAction
+  ): Promise<{ ok: boolean; reason?: string }> {
+    const verdict = this.guard.authorizeLocal(action, this.localContext(e))
+    if (verdict.ok) return { ok: true }
+    if (verdict.reason === 'confirm_required') {
+      const opts: Electron.MessageBoxOptions = {
+        type: 'warning',
+        buttons: ['取消', '继续'],
+        defaultId: 0,
+        cancelId: 0,
+        title: '确认敏感操作',
+        message: '开发者工具当前处于打开状态，确定继续执行该操作？',
+        detail: `操作：${action}`
+      }
+      const win = this.mainWindow && !this.mainWindow.isDestroyed() ? this.mainWindow : null
+      const res = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+      if (res.response === 1) return { ok: true }
+      return { ok: false, reason: 'canceled' }
+    }
+    this.emitLog('warn', `[安全] 本地 IPC 被拒绝：${action}（${verdict.reason ?? 'unknown'}）`)
+    return { ok: false, reason: verdict.reason }
+  }
+
+  private sanitizeBinding(rule?: BindingRule): BindingRule | undefined {
+    if (!rule || typeof rule !== 'object') return undefined
+    const out: BindingRule = {}
+    const put = (key: keyof BindingRule): void => {
+      const value = rule[key]
+      if (typeof value === 'string' && value.trim().length > 0) {
+        out[key] = value.trim().slice(0, 120)
+      }
+    }
+    put('fingerprint')
+    put('name')
+    put('platform')
+    put('netType')
+    put('subnet')
+    return Object.keys(out).length > 0 ? out : undefined
+  }
+
+  /** 质量面板数据入口：把 CastManager 的每拍指标组装成 QualitySample（null = 不可用） */
+  private handleCastStats(p: import('./cast').CastStatsEvent): void {
+    const active = this.cast.active
+    if (!active || p.castId !== active.castId) return
+    const deviceId = active.deviceId
+    const peer = this.control.findPeerByDevice(deviceId)
+    const prev = this.sessionStats.get(deviceId)
+    const st =
+      prev ??
+      {
+        connectAt: peer?.connectAt ?? active.startedAt,
+        reconnects: 0,
+        connectMs: null,
+        firstFrameAt: null,
+        name: active.deviceName,
+        platform: 'android'
+      }
+    this.sessionStats.set(deviceId, st)
+    if (!st.firstFrameAt && p.fps > 0) {
+      st.firstFrameAt = Date.now()
+      st.connectMs = Math.max(0, st.firstFrameAt - st.connectAt)
+    }
+    const route = peer ? resolveRoute(peer.ip) : null
+    const sender = this.senderStats ?? {}
+    const num = (v: unknown): number | null =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null
+    const sample = buildQualitySample({
+      dir: active.dir,
+      controlRttMs: peer?.rttMs ?? p.rttMs,
+      mediaRttMs: p.rttMs,
+      jitterMs: p.jitterMs,
+      lossPermille: p.lossPermille,
+      recvKbps: p.kbps,
+      sentKbps: num(sender.kbps),
+      targetKbps: num(sender.targetKbps),
+      decodedFps: p.fps,
+      encodedFps: num(sender.fps),
+      width: p.width,
+      height: p.height,
+      resolutionSrc: 'sps',
+      encodeMs: num(sender.encodeMs),
+      decodeMs: p.decodeMs,
+      renderMs: p.renderMs,
+      nackSent: p.nackSent,
+      resends: num(sender.resends),
+      framesDropped: p.framesDropped,
+      fragSent: num(sender.fragSent),
+      fragRecv: p.fragRecv,
+      connectMs: st.connectMs,
+      reconnects: st.reconnects,
+      disconnectReason: st.disconnectReason ?? null,
+      net: route
+        ? {
+            type: route.kind,
+            iface: route.iface,
+            subnet: peer ? peerSubnet(peer.ip, route) : route.subnet,
+            routed: route.routed
+          }
+        : { type: 'unknown', iface: null, subnet: null, routed: false }
+    })
+    sample.diagCode = classifyNetwork({
+      lossPermille: sample.lossPermille.v,
+      jitterMs: sample.jitterMs.v,
+      rttMs: sample.latency.controlRttMs.v ?? sample.latency.mediaRttMs.v,
+      fps: sample.fps.decoded.v,
+      virtualEgress: Boolean(route?.virtual),
+      hasFrames: p.fps > 0,
+      controlOk: Boolean(peer)
+    }).code
+    this.quality.ingest(deviceId, sample)
+    this.lastQuality = sample
+  }
+
+  /** 汇总诊断包（同步读取本机数据；脱敏在 diagnostics/redact 内完成） */
+  private collectDiagnostics(): DiagnosticsResult {
+    const active = this.cast.active
+    const activeDevice = active?.deviceId
+    const activePeer = activeDevice ? this.control.findPeerByDevice(activeDevice) : undefined
+    const route = activePeer ? resolveRoute(activePeer.ip) : null
+    const sessions: DiagSession[] = [...this.sessionStats.entries()].map(([deviceId, st]) => ({
+      deviceId,
+      deviceName: st.name,
+      platform: st.platform,
+      connectAt: st.connectAt,
+      disconnectAt: st.disconnectReason ? Date.now() : undefined,
+      disconnectReason: st.disconnectReason,
+      reconnects: st.reconnects,
+      ip: this.control.findPeerByDevice(deviceId)?.ip,
+      perm: [...(this.control.findPeerByDevice(deviceId)?.perm ?? [])]
+    }))
+    const samples = activeDevice ? this.quality.history(activeDevice) : []
+    const aggregate = activeDevice ? this.quality.aggregate(activeDevice) : null
+    const diagnosis = classifyNetwork({
+      controlOk: Boolean(activePeer),
+      hasFrames: (this.lastQuality?.fps.decoded.v ?? 0) > 0,
+      lossPermille: this.lastQuality?.lossPermille.v ?? null,
+      jitterMs: this.lastQuality?.jitterMs.v ?? null,
+      rttMs: this.lastQuality?.latency.controlRttMs.v ?? null,
+      fps: this.lastQuality?.fps.decoded.v ?? null,
+      virtualEgress: Boolean(route?.virtual)
+    })
+
+    const logs: { name: string; data: Buffer }[] = []
+    for (const stream of ['app', 'cast-stats', 'cast-sdp'] as const) {
+      for (const file of this.logs.collect(stream, 4 * 1024 * 1024)) {
+        logs.push({ name: file.name, data: file.data })
+      }
+    }
+
+    const crashes: { name: string; size: number; mtime: number; hash: string }[] = []
+    try {
+      const dir = app.getPath('crashDumps')
+      for (const name of fs.readdirSync(dir).slice(0, 20)) {
+        const full = path.join(dir, name)
+        try {
+          const st = fs.statSync(full)
+          if (!st.isFile()) continue
+          const hash =
+            st.size > 20 * 1024 * 1024
+              ? '<skipped:large>'
+              : crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex').slice(0, 16)
+          crashes.push({ name, size: st.size, mtime: st.mtimeMs, hash })
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* 无崩溃目录 */
+    }
+
+    const display = screen.getPrimaryDisplay()
+    const system = {
+      appVersion: app.getVersion(),
+      electron: process.versions.electron,
+      chrome: process.versions.chrome,
+      node: process.versions.node,
+      platform: process.platform,
+      arch: process.arch,
+      osRelease: os.release(),
+      cpuCount: os.cpus().length,
+      totalMemMb: Math.round(os.totalmem() / (1024 * 1024)),
+      freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      locale: app.getLocale(),
+      primaryDisplay: {
+        width: display.size.width,
+        height: display.size.height,
+        scaleFactor: display.scaleFactor
+      }
+    }
+    const network = {
+      interfaces: listInterfaces().map((i) => ({
+        name: i.name,
+        address: i.address,
+        cidr: i.cidr,
+        kind: i.kind,
+        virtual: i.virtual
+      })),
+      lanAddresses: this.lans,
+      route: route
+        ? {
+            egress: route.egress,
+            iface: route.iface,
+            subnet: route.subnet,
+            routed: route.routed,
+            kind: route.kind,
+            virtual: route.virtual
+          }
+        : null,
+      peerIp: activePeer?.ip ?? null
+    }
+
+    return buildDiagnostics({
+      version: app.getVersion(),
+      platform: 'windows',
+      keepFullIp: this.store.settings.diagIncludeFullIp,
+      system,
+      network,
+      access: this.access.snapshot(),
+      devices: this.store.devices,
+      sessions,
+      quality: {
+        samples,
+        aggregate,
+        history: this.quality.sessionHistory(),
+        diagnosis
+      },
+      settings: { ...this.store.settings } as unknown as Record<string, unknown>,
+      logs,
+      crashes
+    })
+  }
+
+  private async exportDiagnostics(): Promise<{ ok: boolean; path?: string; message?: string }> {
+    const win = this.mainWindow && !this.mainWindow.isDestroyed() ? this.mainWindow : null
+    const opts: Electron.SaveDialogOptions = {
+      title: '导出诊断包',
+      defaultPath: path.join(app.getPath('downloads'), diagFileName('windows')),
+      filters: [{ name: 'ZIP 压缩包', extensions: ['zip'] }]
+    }
+    const res = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+    if (res.canceled || !res.filePath) return { ok: false, message: '已取消导出。' }
+    try {
+      const diag = this.collectDiagnostics()
+      const tmp = `${res.filePath}.tmp`
+      fs.writeFileSync(tmp, diag.zip)
+      fs.renameSync(tmp, res.filePath)
+      this.lastDiagSummary = diag.summary
+      this.lastDiagZip = diag.zip
+      this.emitLog('info', `诊断包已导出（${diag.zip.length} 字节，${diag.entries.length} 个条目）`)
+      return { ok: true, path: res.filePath }
+    } catch (e) {
+      return { ok: false, message: `导出失败：${(e as Error).message}` }
+    }
+  }
+
+  private copyDiagnosticsSummary(): { ok: boolean; message?: string } {
+    try {
+      const diag = this.collectDiagnostics()
+      this.lastDiagSummary = diag.summary.slice(0, 8192)
+      this.lastDiagZip = diag.zip
+      clipboard.writeText(this.lastDiagSummary)
+      return { ok: true, message: '诊断摘要已复制到剪贴板。' }
+    } catch (e) {
+      return { ok: false, message: `生成摘要失败：${(e as Error).message}` }
+    }
+  }
+
+  private async uploadDiagnosticsPackage(): Promise<{ ok: boolean; message?: string }> {
+    const url = this.store.settings.diagUploadUrl.trim()
+    if (!url) return { ok: false, message: '尚未配置诊断上传地址。' }
+    if (!url.startsWith('https://')) return { ok: false, message: '为保护隐私，仅允许上传到 https 地址。' }
+    try {
+      const zip = this.lastDiagZip ?? this.collectDiagnostics().zip
+      return await uploadDiagnostics(url, zip, diagFileName('windows'))
+    } catch (e) {
+      return { ok: false, message: `上传失败：${(e as Error).message}` }
+    }
+  }
+
   private wireIpc(): void {
     ipcMain.handle('app:getState', () => this.buildState())
     ipcMain.handle('app:version', () => app.getVersion())
@@ -467,6 +925,164 @@ export class Controller {
       this.store.touchDevice(deviceId, { name: name.slice(0, 40) })
       this.broadcastState()
       return true
+    })
+
+    // ---- v0.3 连接码 / 授权（全部先经 SessionGuard.authorizeLocal） ----
+    ipcMain.handle(
+      'access:codeCreate',
+      async (
+        e,
+        opts?: { ttlMode?: CodeTtlMode; binding?: BindingRule; preset?: PermissionPreset; permissions?: Capability[] }
+      ) => {
+        const guard = await this.guardLocal(e, 'code.create')
+        if (!guard.ok) return null
+        const allowed: CodeTtlMode[] = ['5m', '10m', '20m', 'today']
+        const ttlMode =
+          opts?.ttlMode && allowed.includes(opts.ttlMode) ? opts.ttlMode : this.store.settings.codeDefaultTtl
+        const code = this.pairing.create({
+          ttlMode,
+          binding: this.sanitizeBinding(opts?.binding),
+          permissions: opts?.permissions ? normalizeRequested(opts.permissions) : undefined,
+          preset: opts?.preset,
+          createdBy: 'operator'
+        })
+        this.emitLog('info', `已生成连接码 ${code.codeId}（${ttlMode}）`)
+        this.broadcastState()
+        this.bridge.pushStatus()
+        return this.pairing.viewOf(code.codeId)
+      }
+    )
+    ipcMain.handle('access:codeRevoke', async (e, codeId: string) => {
+      const guard = await this.guardLocal(e, 'code.revoke')
+      if (!guard.ok) return false
+      const ok = this.pairing.revoke(codeId)
+      if (ok) this.emitLog('info', `连接码已作废 ${codeId}`)
+      this.broadcastState()
+      this.bridge.pushStatus()
+      return ok
+    })
+    ipcMain.handle('access:records', async (e, limit?: number) => {
+      const guard = await this.guardLocal(e, 'record.list')
+      if (!guard.ok) return []
+      const n = typeof limit === 'number' && limit > 0 ? Math.min(100, Math.floor(limit)) : 30
+      return this.access.listRecords(n)
+    })
+    ipcMain.handle('access:grantUpdate', async (e, deviceId: string, permIn: Capability[]) => {
+      const guard = await this.guardLocal(e, 'grant.update')
+      if (!guard.ok) return { ok: false, message: '操作未通过本地鉴权。' }
+      const grant = this.access.getGrant(deviceId)
+      if (!grant) return { ok: false, message: '该设备没有授权记录，请重新配对。' }
+      const perm = effectiveCapabilities(permIn)
+      grant.perm = perm
+      grant.permRequested = normalizeRequested(permIn)
+      grant.source = 'operator'
+      grant.revokedAt = undefined
+      grant.grantedAt = Date.now()
+      this.access.upsertGrant(grant)
+      this.store.touchDevice(deviceId, { perm, grantId: grant.grantId, grantSource: 'operator' })
+      const peer = this.control.findPeerByDevice(deviceId)
+      if (peer) {
+        // 被控端立即生效：更新内存权限并通知对端（旧客户端忽略未知消息）
+        peer.perm = new Set(perm)
+        peer.permRequested = new Set(grant.permRequested)
+        this.control.send(peer, {
+          t: 'perm.update',
+          perm,
+          permRequested: grant.permRequested,
+          grantId: grant.grantId,
+          reason: 'operator_change',
+          effectiveAt: Date.now()
+        })
+      }
+      this.emitLog('info', `已更新设备授权 ${deviceId}：${perm.join(',') || '无'}`)
+      this.broadcastState()
+      return { ok: true }
+    })
+    ipcMain.handle('access:grantRevoke', async (e, deviceId: string, disconnect: boolean) => {
+      const guard = await this.guardLocal(e, 'grant.revoke')
+      if (!guard.ok) return { ok: false, message: '操作未通过本地鉴权。' }
+      const grant = this.access.revokeGrant(deviceId)
+      if (!grant) return { ok: false, message: '该设备没有授权记录。' }
+      this.store.touchDevice(deviceId, { perm: [] })
+      const peer = this.control.findPeerByDevice(deviceId)
+      const st = this.sessionStats.get(deviceId)
+      if (st) st.disconnectReason = 'perm_revoked'
+      if (peer) {
+        peer.perm = new Set()
+        if (!disconnect) {
+          this.control.send(peer, {
+            t: 'perm.update',
+            perm: [],
+            grantId: grant.grantId,
+            reason: 'revoked',
+            effectiveAt: Date.now()
+          })
+        }
+      }
+      if (disconnect) this.control.kick(deviceId, '临时授权已撤销', 'perm_revoked')
+      this.emitLog(
+        'warn',
+        `已撤销设备授权 ${deviceId}${disconnect ? '，并断开当前会话' : '，保留会话但能力指令被拒绝'}`
+      )
+      this.broadcastState()
+      return {
+        ok: true,
+        message: disconnect ? '已撤销授权并断开当前会话。' : '已撤销授权，当前会话保留但能力指令被拒绝。'
+      }
+    })
+
+    // ---- v0.3 质量面板 / 诊断包 ----
+    ipcMain.handle('quality:get', async (e) => {
+      const guard = await this.guardLocal(e, 'quality.read')
+      if (!guard.ok) return null
+      return this.lastQuality
+    })
+    ipcMain.handle('quality:restore', async (e) => {
+      const guard = await this.guardLocal(e, 'quality.restore')
+      if (!guard.ok) return { ok: false, message: '操作未通过本地鉴权。' }
+      if (!this.cast.active) return { ok: false, message: '当前没有进行中的投屏会话。' }
+      const ok = this.cast.requestAbrRestore()
+      return { ok, message: ok ? '已请求手机端恢复画质。' : '请求发送失败。' }
+    })
+    ipcMain.handle('diag:export', async (e) => {
+      const guard = await this.guardLocal(e, 'diag.export')
+      if (!guard.ok) return { ok: false, message: '操作未通过本地鉴权。' }
+      const res = await this.exportDiagnostics()
+      if (res.ok && res.path) {
+        shell.showItemInFolder(res.path)
+        this.snackbar('诊断包已导出', 'success')
+      } else if (res.message) {
+        this.snackbar(res.message, 'warn')
+      }
+      return res
+    })
+    ipcMain.handle('diag:copySummary', async (e) => {
+      const guard = await this.guardLocal(e, 'diag.export')
+      if (!guard.ok) return { ok: false, message: '操作未通过本地鉴权。' }
+      const res = this.copyDiagnosticsSummary()
+      if (res.message) this.snackbar(res.message, res.ok ? 'success' : 'warn')
+      return res
+    })
+    ipcMain.handle('diag:upload', async (e) => {
+      const guard = await this.guardLocal(e, 'diag.upload')
+      if (!guard.ok) return { ok: false, message: '操作未通过本地鉴权。' }
+      const res = await this.uploadDiagnosticsPackage()
+      if (res.message) this.snackbar(res.message, res.ok ? 'success' : 'error')
+      return res
+    })
+    ipcMain.handle('log:info', async (e) => {
+      const guard = await this.guardLocal(e, 'quality.read')
+      if (!guard.ok) return { totalBytes: 0, files: [] }
+      return {
+        totalBytes: this.logs.sizeBytes(),
+        files: this.logs.describe().map((f) => ({ stream: f.stream, size: f.size, maxBytes: f.maxBytes }))
+      }
+    })
+    ipcMain.handle('log:clear', async (e) => {
+      const guard = await this.guardLocal(e, 'log.clear')
+      if (!guard.ok) return
+      this.logs.clear()
+      this.emitLog('info', '日志已清空')
     })
     ipcMain.handle('cast:stop', () => {
       this.cast.stop('本机停止投屏', true)
@@ -530,7 +1146,23 @@ export class Controller {
           turnCredential: merged.turnCredential.trim()
         }
       }
+      // 诊断上传仅允许 https；http 地址直接拒绝保存（隐私红线）
+      if (patch.diagUploadUrl !== undefined) {
+        const url = String(patch.diagUploadUrl).trim()
+        if (url && !url.startsWith('https://')) {
+          this.snackbar('诊断上传地址必须以 https:// 开头，已拒绝保存。', 'warn')
+          this.broadcastState()
+          return before
+        }
+        applied = { ...applied, diagUploadUrl: url }
+      }
+      if (patch.logMaxMb !== undefined) {
+        const mb = Math.round(Number(patch.logMaxMb))
+        applied = { ...applied, logMaxMb: Number.isFinite(mb) ? Math.min(64, Math.max(1, mb)) : 8 }
+      }
       const next = this.store.saveSettings(applied)
+      if (applied.codeDefaultTtl) this.pairing.defaultTtlMode = next.codeDefaultTtl
+      if (next.logMaxMb) this.logs.setMaxMb(next.logMaxMb)
       if (applied.deviceName && applied.deviceName !== before.deviceName) {
         this.mdns.rename(next.deviceName)
         for (const peer of this.control.peersReady()) {
@@ -647,6 +1279,7 @@ export class Controller {
           rttMs: number
           jitterMs?: number
           decodeMs?: number
+          renderMs?: number
         }
       ) => {
         this.cast.handleStats(p)
@@ -746,9 +1379,11 @@ export class Controller {
     }
   }
 
-  emitLog(level: string, message: string): void {    if (level === 'error') console.error('[fengli]', message)
+  emitLog(level: string, message: string): void {
+    if (level === 'error') console.error('[fengli]', message)
     else if (level === 'warn') console.warn('[fengli]', message)
     else console.log('[fengli]', message)
+    this.logs?.write('app', `${new Date().toISOString()} ${level.toUpperCase()} ${message}`)
   }
 
   quit(): void {

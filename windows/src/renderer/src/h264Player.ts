@@ -21,6 +21,8 @@ export interface PlayerStats {
   fps: number
   /** 到达渲染进程 → 解码输出 的平均耗时（毫秒），包含解码排队 */
   decodeMs: number
+  /** WebGL 纹理上传 + 绘制的平均耗时（毫秒）；未采样时为 null（不可用） */
+  renderMs: number | null
   codec: string
   hardwareAcceleration: string
   decodeErrors: number
@@ -93,6 +95,8 @@ export class H264GlPlayer {
   private decodedInWindow = 0
   private decodeLatencySumMs = 0
   private decodeLatencySamples = 0
+  private renderLatencySumMs = 0
+  private renderLatencySamples = 0
   private decodeErrors = 0
   private droppedFrames = 0
   private statsTimer = 0
@@ -102,6 +106,7 @@ export class H264GlPlayer {
     height: 0,
     fps: 0,
     decodeMs: 0,
+    renderMs: null,
     codec: '',
     hardwareAcceleration: '—',
     decodeErrors: 0,
@@ -457,8 +462,12 @@ export class H264GlPlayer {
     gl.activeTexture(gl.TEXTURE0)
     gl.bindTexture(gl.TEXTURE_2D, texture)
     // VideoFrame 由 Chromium GPU 解码输出，上传到 WebGL 纹理后直接合成显示
+    const renderStart = nowMs()
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    // 渲染耗时采样：包含纹理上传与绘制调用（GPU 异步完成，属于下界估计）
+    this.renderLatencySumMs += nowMs() - renderStart
+    this.renderLatencySamples += 1
   }
 
   private handleDecoderError(gen: number, error: DOMException): void {
@@ -494,14 +503,19 @@ export class H264GlPlayer {
     if (this.destroyed) return
     const fps = this.decodedInWindow
     const decodeMs = this.decodeLatencySamples > 0 ? this.decodeLatencySumMs / this.decodeLatencySamples : 0
+    const renderMs =
+      this.renderLatencySamples > 0 ? this.renderLatencySumMs / this.renderLatencySamples : null
     this.decodedInWindow = 0
     this.decodeLatencySumMs = 0
     this.decodeLatencySamples = 0
+    this.renderLatencySumMs = 0
+    this.renderLatencySamples = 0
     this.stats = {
       width: this.width,
       height: this.height,
       fps,
       decodeMs,
+      renderMs,
       codec: this.activeCodec || this.stats.codec,
       hardwareAcceleration: String(this.activeHw),
       decodeErrors: this.decodeErrors,

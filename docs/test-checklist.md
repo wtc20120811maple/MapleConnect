@@ -7,10 +7,10 @@
 
 | 项目 | 命令 | 期望结果 | 当前状态 |
 | ---- | ---- | ---- | ---- |
-| Windows 单元测试 | cd windows; npm test | 29 项通过（含 TURN 配置校验 8 项） | 通过 |
+| Windows 单元测试 | cd windows; npm test | 58 项通过（核心 29 + 连接码 9 + 质量 7 + 诊断 6 + SessionGuard 7） | 通过 |
 | Windows 类型检查 | cd windows; npm run typecheck | 主进程与渲染进程均无错误 | 通过 |
-| Windows 渲染烟雾测试 | cd windows; npm run test:renderer | 隐藏 Electron 窗口内 WebCodecs H.264 解码 + WebGL2 渲染通过，方向/颜色断言通过 | 通过 |
-| Windows 生产构建 | cd windows; npm run build | out/main、out/preload、out/renderer 生成成功 | 通过 |
+| Windows 渲染烟雾测试 | cd windows; npm run test:renderer | 隐藏 Electron 窗口内 WebCodecs H.264 解码 + WebGL2 渲染通过，方向/颜色断言通过 | 通过（需要图形环境，无头用 xvfb-run） |
+| Windows 生产构建 | cd windows; npm run build | out/main、out/preload、out/renderer 生成成功 | 通过（0.3.0） |
 | Android 单元测试 | cd android; ./gradlew testDebugUnitTest | ABR 4 + RTP 协议 3 + Annex-B 3 + M1 信任固定 8 + TURN 配置 8 = 26 项通过 | 通过 |
 | Android 编译 | cd android; ./gradlew compileDebugKotlin | 编译通过 | 通过 |
 | Android 调试 APK | cd android; ./gradlew assembleDebug | 生成 app-debug.apk，约 102MB，debug 签名 | 通过（release/Fengli-0.2.1.apk，versionCode 5） |
@@ -30,6 +30,10 @@
 - M1 信任固定：重连公钥不匹配/无绑定即拒绝、验证码配对允许新增或更新、未发 pair.request 的 pair.result 拒绝、公钥严格比较。
 - TURN 配置：默认三项全空禁用中继；部分填写、非法地址/端口被拒绝；有效配置只生成用户自备的 ICE server，不附加任何官方/第三方服务器；打洞失败提示文案固定。
 - 渲染烟雾测试：真实 WebCodecs 编码 → H.264 Annex-B → H264GlPlayer 解码 → WebGL2 纹理/绘制 → 像素断言。
+- 连接码安全（v0.3）：四档有效期（含本地 23:59:59）、单次使用、并发 claim -> busy、release 恢复、设备绑定五类约束、作废、权限模型、数据迁移/损坏恢复、记录清理、磁盘无明文码、六态主码回退。
+- SessionGuard（v0.3）：能力维度（status.view/screen.cast/remote.input/file.transfer）、screen.stop 收尾例外、归属优先于能力、未知指令不计数、空权限 fail-closed、旧客户端全权、本地 IPC 四道检查（窗口/来源/集控/DevTools）。
+- 连接质量（v0.3）：null=不可用 vs 数值 0、stale 降级、异常阈值、聚合均值/p95/峰值、quality-history 不含 IP、接口分类（Tailscale/ZeroTier/EasyTier/WireGuard）、CIDR/路由、8 类网络诊断。
+- 诊断包（v0.3）：ZIP 回读/CRC 篡改检测、目录与 manifest/checksums 自洽、脱敏（码/token/密钥/公钥原文/路径/IP/设备名）、22MB 日志截断到 20MB、日志轮转与写入脱敏。
 - 打包检查：debug APK 的 aapt 元数据（versionName 0.2.1 / versionCode 5 / targetSdk 35）、apksigner v2 debug 签名、zipalign -P 16（16KB 对齐）均通过；ScreenCastService 的 foregroundServiceType 为 0x20（mediaProjection）。
 
 **环境限制（2026-12-17）**：当前构建机没有连接 Android 真机（adb devices 为空），也未安装 Android Emulator/系统镜像；因此所有标有「真机」的项目尚未执行。桌面端联调还需要至少一台安装 release/Fengli-0.2.1.apk 的手机。完成设备连接后，按第 2–10 节逐项执行并填写第 11 节记录表。
@@ -170,4 +174,66 @@
 | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
 |  |  |  |  |  |  |  |  |  |  |
 
-> 建议将手机 cast-log.txt 与 Windows cast-stats.log 压缩后随验收记录归档；若出现异常，请同时记录测试时间点与网络拓扑。
+> 建议将手机 cast-log.txt 与 Windows `logs/cast-stats.log` 压缩后随验收记录归档；若出现异常，请同时记录测试时间点与网络拓扑。
+
+## 12. 连接码安全增强（v0.3）
+
+| 用例 | 步骤 | 期望 |
+| --- | --- | --- |
+| 有效期 5/10/20 分钟 | 分别创建三档码，等待到期 | 到期前可配对；到期后 `pair.result.reason=expired`，界面显示「已过期」 |
+| 今天内 | 23:58 创建「今天内」码 | 23:59:59 前可配对；跨午夜后过期，不复活 |
+| 单次使用 | 用同一码连续配对两台手机 | 第一台成功；第二台 `used`；已建立会话不断开 |
+| 并发配对 | 两台手机同时提交同一码 | 一台成功/等待确认，另一台 `busy` |
+| 拒绝后重用 | 电脑端点「拒绝」后用同一码再配对 | 码回到待使用，可再次配对 |
+| 指纹绑定 | 绑定 A 手机指纹，B 手机尝试 | `binding_mismatch`，`detail.constraint=fingerprint`，界面显示「绑定不匹配」 |
+| 网段/网络类型绑定 | 绑定局域网，手机经 Tailscale 连接 | `binding_mismatch`，detail 指明 `netType`/`subnet` |
+| 平台/名称绑定 | 绑定 android/名称，Windows 或改名后连接 | 明确拒绝，文案提示"自报信息，仅用于防误连" |
+| 手动作废 | 作废待使用码后手机提交 | `revoked`；已有会话不受影响；插件显示「已作废」 |
+| 临时权限 | 仅投屏码配对后发送 `input.event` / `file.offer` | 指令被 SessionGuard 拒绝（`perm_denied`），日志有安全告警，连接不因单次拒绝被踢 |
+| 权限修改 | 设备卡片改为「仅查看状态」 | 在线设备收到 `perm.update`；`screen.start` 被拒绝 |
+| 撤销授权（保留会话） | 点「仅撤销」 | 会话保留，后续能力指令全部拒绝 |
+| 撤销授权（断开） | 点「撤销并断开」 | 收到 `session.kick{code:perm_revoked}` 并断开；重连 `reject{reason:revoked}` |
+| 旧数据升级 | 用 v0.2.1 的 `devices.json` 启动 v0.3 后重连 | 自动补建 legacy 完整授权，重连成功 |
+| 数据库损坏 | 手工破坏 `access-control.json` | 启动不崩溃，生成 `access-control.corrupt-*`，重连可重新配对 |
+| 本地 IPC 鉴权 | 从 DevTools/非主窗口调用 `access:codeCreate` | 被拒绝；DevTools 打开时导出/撤销需系统确认 |
+
+## 13. 连接质量面板（v0.3）
+
+| 用例 | 步骤 | 期望 |
+| --- | --- | --- |
+| 指标齐全 | 开始投屏 10 秒 | 延迟/抖动/丢包/带宽/帧率/分辨率/解码/渲染/UDP/NACK/重连/网络类型均有值或「不可用」 |
+| 不可用语义 | 手机未发送 `sender.stats` | 编码耗时/目标码率/发送分片显示「不可用」，不显示 0 |
+| 链路可用带宽 | 任意网络 | 固定「不可用」，不出现推测值 |
+| 历史趋势 | 观察 2 分钟 | 四条 sparkline 有数据；断开后停止更新 |
+| 异常提示 | 弱网（限速/丢包工具） | 顶部出现「网络异常：丢包/延迟…」，健康徽标变一般/较差 |
+| 自动降档 | 持续弱网 | 分辨率/帧率/码率按既有 ABR 下降，面板数值随之变化 |
+| 手动恢复 | 点「恢复画质」 | 手机端按既有恢复顺序回升；旧客户端忽略但提示已发送 |
+| 网络识别 | 分别经局域网/Tailscale/ZeroTier/EasyTier/WireGuard 连接 | 网络类型、出口网卡、网段、是否经网关显示正确 |
+| 网络诊断 | 关防火墙端口/停 Tailscale/输错码 | 分别显示端口拦截/虚拟网卡异常/配对失效 |
+| 双实例 | `FENGLI_DEV_MULTI=1 npm run dev -- --port-offset=100` | 两实例可同时运行，端口不冲突（仅开发态） |
+
+## 14. 诊断包（v0.3）
+
+| 用例 | 步骤 | 期望 |
+| --- | --- | --- |
+| 导出完整性 | 投屏中导出 | ZIP 含 manifest/summary/system/network/pairing/sessions/quality/config/logs/crash/checksums |
+| 回读校验 | 解压后按 `checksums.sha256` 校验 | 全部一致；manifest 文件清单与实际文件一一对应 |
+| 脱敏-码 | 日志中写字面连接码后导出 | 包内无完整码，只有 `连接码 <redacted>` |
+| 脱敏-密钥/token | 触发配对并导出 | 无私钥/会话密钥/token/密码/验证码 |
+| 脱敏-公钥 | 查看 `pairing.json` | 只有 `pubKeyFingerprint`，无 SPKI 原文 |
+| 脱敏-路径/IP | 发送文件并导出 | 路径为 `<dir>/文件名.<ext>`；IP 为 `a.b.*.*` |
+| 完整 IP 选项 | 设置开启"包含完整 IP"后导出 | 包内出现完整内网地址；关闭后恢复掩码 |
+| 复制摘要 | 点「复制摘要」 | 剪贴板为中文摘要，含版本/会话/质量/诊断/审计 ID，无敏感值 |
+| 可选上传 | 配置 https 地址 → 上传 | 二次确认后 POST；http 地址无法保存；超时/失败有提示 |
+| 超大日志 | 制造 >20MB 日志后导出 | 包 ≤20MB，日志取尾部，不报内存错误 |
+| 日志轮转 | 持续运行至超过上限 | 生成 `.1`…`.5`，最旧被删除，单文件不超上限 |
+| 清空日志 | 设置页清空 | 日志文件删除，总占用归零，不影响配对/投屏 |
+
+## 15. 三项功能验收标准
+
+- **连接码**：四档有效期与「今天内」截止正确；单次使用不影响已建会话；五类绑定可组合且拒绝原因明确；作废后禁止新连接；记录含规定的全部字段且不含码/密钥/token/文件内容；临时权限由被控端二次校验；旧客户端与旧数据可平滑升级。
+- **质量面板**：规定的全部指标可显示，无法测量时显示「不可用」；网络类型/出口网卡/网段可识别；异常有提示；自动降档沿用既有能力且可手动恢复；网络诊断可区分六类故障。
+- **诊断包**：一键导出规定目录；脱敏覆盖全部敏感项且 IP 默认掩码；支持本地保存、分享（定位文件）、复制摘要、可选 https 上传；日志自动轮转并限制大小；生成后自校验通过。
+- **安全边界**：`proto=1`；ECDSA/ECDH/AES-256-GCM/公钥固定/媒体面 token 未改动；所有新接口经 SessionGuard（本地 IPC 用 `authorizeLocal`，会话指令用 `authorize`）；旧 Android 客户端缺字段时按安全默认值运行。
+
+> 未完成/受限项：ClassIsland 插件与 Android 端无法在当前构建机编译验证（无 dotnet / 无 Android 设备）；`clipboard`、`cli` 能力为预留未实现；链路可用带宽不可测量；Android 侧 `sender.stats`、`perm.update`、`cast.abr_restore` 的消费逻辑需由 Android 角色补齐。

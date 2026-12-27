@@ -29,12 +29,21 @@ import {
   TrashIcon,
   WifiIcon
 } from './icons'
+import {
+  CAPABILITY_LABELS,
+  IMPLEMENTED_CAPABILITIES,
+  RESERVED_CAPABILITIES,
+  type BindingRule,
+  type Capability,
+  type CodeTtlMode,
+  type PermissionPreset
+} from '@shared/accessTypes'
 import { LogoIcon } from './LogoIcon'
+import { QualityPanel } from './QualityPanel'
 import { TURN_FALLBACK_HINT, validateTurnConfig } from '@shared/turn'
 import { formatBytes, formatClock, formatSpeed, remainingText } from './format'
 
 const api = window.desktop.api
-const CODE_TTL_MS = 300_000
 
 type SnackTone = SnackbarMessage['tone']
 
@@ -178,6 +187,7 @@ export default function App() {
 
         <div className="col">
           {state.cast && <CastBanner state={state} />}
+          {state.cast && <QualityPanel sample={state.quality} />}
           <DevicesCard
             state={state}
             onForget={(id) => void api.forgetDevice(id)}
@@ -226,11 +236,55 @@ export default function App() {
 
 /* ------------------------------ 配对卡片 ------------------------------ */
 
+const TTL_OPTIONS: { mode: CodeTtlMode; label: string }[] = [
+  { mode: '5m', label: '5 分钟' },
+  { mode: '10m', label: '10 分钟' },
+  { mode: '20m', label: '20 分钟' },
+  { mode: 'today', label: '今天内' }
+]
+
+const CODE_STATE_TEXT: Record<string, { label: string; hint: string }> = {
+  pending: { label: '待使用', hint: '手机输入连接码或扫码即可配对' },
+  claiming: { label: '待确认', hint: '正在等待你在电脑端确认' },
+  used: { label: '已使用', hint: '该码已完成配对并失效；已建立的会话不受影响' },
+  expired: { label: '已过期', hint: '超过有效期，请生成新码' },
+  revoked: { label: '已作废', hint: '该码已被手动作废，禁止新连接' },
+  binding_mismatch: { label: '绑定不匹配', hint: '有设备尝试连接但不符合绑定条件，码仍可使用' },
+  failed: { label: '连接失败', hint: '上次连接未成功，可查看记录或生成新码' },
+  none: { label: '无可用码', hint: '请生成新的连接码' }
+}
+
+const RECORD_RESULT_TEXT: Record<string, string> = {
+  success: '配对成功',
+  bad_code: '连接码错误',
+  locked: '尝试过多已锁定',
+  expired: '连接码已过期',
+  revoked: '连接码已作废',
+  used: '连接码已使用',
+  binding_mismatch: '绑定不匹配',
+  denied: '已拒绝',
+  busy: '正在被其他设备使用',
+  rate_limited: '绑定失败过多',
+  signature: '签名无效',
+  identity: '身份校验失败',
+  proto: '协议版本不兼容',
+  network: '网络/状态异常'
+}
+
 function PairCard({ state }: { state: AppState }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const code = state.pairingCode
+  const primary = state.pairingCodes[0]
+  const lastRecord = state.accessRecords[0]
   const [now, setNow] = useState(Date.now())
   const [host, setHost] = useState(state.lanAddress)
+  const [ttl, setTtl] = useState<CodeTtlMode>(state.settings.codeDefaultTtl)
+  const [advanced, setAdvanced] = useState(false)
+  const [binding, setBinding] = useState<BindingRule>({})
+  const [preset, setPreset] = useState<PermissionPreset>('full')
+  const [custom, setCustom] = useState<Capability[]>(['status.view', 'screen.cast', 'remote.input', 'file.transfer'])
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState('')
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000)
@@ -242,7 +296,7 @@ function PairCard({ state }: { state: AppState }) {
   }, [state.lanAddresses, state.lanAddress, host])
 
   useEffect(() => {
-    if (!code || !canvasRef.current) return
+    if (!code || !code.code || !canvasRef.current) return
     const payload = `fengli://pair?v=1&h=${host}:47651&c=${code.code}&n=${encodeURIComponent(state.deviceName)}`
     void QRCode.toCanvas(canvasRef.current, payload, {
       width: 172,
@@ -252,10 +306,56 @@ function PairCard({ state }: { state: AppState }) {
     }).catch(() => undefined)
   }, [code?.code, host, state.deviceName])
 
+  const uiState: string = useMemo(() => {
+    // 只把"操作员可处理"的失败提升为状态卡，普通输错码不打断正常展示
+    const actionable = new Set(['binding_mismatch', 'rate_limited', 'locked'])
+    if (
+      lastRecord &&
+      actionable.has(lastRecord.result) &&
+      Date.now() - lastRecord.startedAt < 5 * 60_000 &&
+      (!primary || primary.state === 'pending' || primary.state === 'claiming')
+    ) {
+      return lastRecord.result === 'binding_mismatch' ? 'binding_mismatch' : 'failed'
+    }
+    return primary?.state ?? 'none'
+  }, [lastRecord, primary])
+
+  const lastFailed =
+    lastRecord && lastRecord.result !== 'success' && Date.now() - lastRecord.startedAt < 5 * 60_000
+      ? lastRecord
+      : null
+
   const remainMs = code ? Math.max(0, code.expiresAt - now) : 0
-  const frac = Math.max(0, Math.min(1, remainMs / CODE_TTL_MS))
-  const warn = remainMs <= 60_000
-  const digits = code ? code.code.split('') : ['-', '-', '-', '-', '-', '-']
+  const totalMs = primary ? Math.max(1, primary.expiresAt - primary.createdAt) : 300_000
+  const frac = Math.max(0, Math.min(1, remainMs / totalMs))
+  const isToday = primary?.ttlMode === 'today'
+  const warn = !isToday && remainMs <= 60_000
+  const active = Boolean(code?.code) && (primary?.state === 'pending' || primary?.state === 'claiming')
+  const digits = active && code?.code ? code.code.split('') : ['-', '-', '-', '-', '-', '-']
+
+  const hasBinding = Object.values(binding).some((v) => typeof v === 'string' && v.trim().length > 0)
+
+  const generate = async (): Promise<void> => {
+    setBusy(true)
+    setNote('')
+    try {
+      // 与旧版语义一致：生成新码前先作废当前待使用的码（"今天内"码同样立即失效）
+      if (primary && (primary.state === 'pending' || primary.state === 'claiming')) {
+        await api.codeRevoke(primary.codeId)
+      }
+      const view = await api.codeCreate({
+        ttlMode: ttl,
+        binding: hasBinding ? binding : undefined,
+        preset,
+        permissions: preset === 'custom' ? custom : undefined
+      })
+      if (!view) setNote('操作未通过本地鉴权，已取消。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const status = CODE_STATE_TEXT[uiState] ?? CODE_STATE_TEXT.none
 
   return (
     <section className="card pair-card">
@@ -267,43 +367,181 @@ function PairCard({ state }: { state: AppState }) {
         </span>
       </div>
 
-      <div className="qr-wrap">
-        <canvas ref={canvasRef} width={172} height={172} />
+      <div className="ttl-seg">
+        {TTL_OPTIONS.map((opt) => (
+          <button
+            key={opt.mode}
+            className={`seg${ttl === opt.mode ? ' active' : ''}`}
+            onClick={() => setTtl(opt.mode)}
+          >
+            {opt.label}
+          </button>
+        ))}
       </div>
 
-      <div className="divider">或输入连接码</div>
+      {active ? (
+        <>
+          {lastFailed && (
+            <div className="warn-box" style={{ margin: '0 0 8px' }}>
+              上次连接未成功：{RECORD_RESULT_TEXT[lastFailed.result] ?? lastFailed.result}
+              {lastFailed.deviceName ? `（${lastFailed.deviceName}）` : ''}
+              {lastFailed.failReason ? ` · ${lastFailed.failReason}` : ''}
+            </div>
+          )}
+          <div className="qr-wrap">
+            <canvas ref={canvasRef} width={172} height={172} />
+          </div>
 
-      <div className="code-row">
-        <div className="code-group">
-          {digits.slice(0, 3).map((d, i) => (
-            <span className="digit" key={`a${i}`}>
-              {d}
+          <div className="divider">或输入连接码</div>
+
+          <div className="code-row">
+            <div className="code-group">
+              {digits.slice(0, 3).map((d, i) => (
+                <span className="digit" key={`a${i}`}>
+                  {d}
+                </span>
+              ))}
+            </div>
+            <span className="code-dash" />
+            <div className="code-group">
+              {digits.slice(3).map((d, i) => (
+                <span className="digit" key={`b${i}`}>
+                  {d}
+                </span>
+              ))}
+            </div>
+            <button className="icon-btn" title="生成新连接码" disabled={busy} onClick={() => void generate()}>
+              <RefreshIcon />
+            </button>
+          </div>
+
+          <div className={`ttl${warn ? ' warn' : ''}`}>
+            <div className="ttl-bar">
+              <i style={{ width: `${frac * 100}%` }} />
+            </div>
+            <span className="ttl-text">
+              {isToday ? '今日有效（23:59 前）' : `${warn ? '即将失效 ' : ''}${remainingText(remainMs)}`}
             </span>
-          ))}
+          </div>
+        </>
+      ) : (
+        <div className={`code-state-card ${uiState}`}>
+          <div className={`state-badge ${uiState}`}>{status.label}</div>
+          <div className="state-hint">{status.hint}</div>
+          <button className="btn filled small" disabled={busy} onClick={() => void generate()}>
+            <RefreshIcon size={14} /> 生成新码
+          </button>
         </div>
-        <span className="code-dash" />
-        <div className="code-group">
-          {digits.slice(3).map((d, i) => (
-            <span className="digit" key={`b${i}`}>
-              {d}
-            </span>
-          ))}
-        </div>
-        <button
-          className="icon-btn"
-          title="刷新连接码"
-          onClick={() => void api.refreshCode()}
-        >
-          <RefreshIcon />
-        </button>
-      </div>
+      )}
 
-      <div className={`ttl${warn ? ' warn' : ''}`}>
-        <div className="ttl-bar">
-          <i style={{ width: `${frac * 100}%` }} />
+      {primary && (primary.binding || primary.permEffective.length > 0) && (
+        <div className="chip-row">
+          {primary.binding && <span className="chip">已绑定设备条件</span>}
+          <span className="chip">{primary.permEffective.length} 项能力</span>
+          <span className="chip">{primary.ttlMode === 'today' ? '今日有效' : `${primary.ttlMode}`}</span>
         </div>
-        <span className="ttl-text">{warn ? '即将失效 ' : ''}{remainingText(remainMs)}</span>
-      </div>
+      )}
+
+      <button className="btn text small" onClick={() => setAdvanced((v) => !v)}>
+        {advanced ? '收起高级设置' : '高级设置：绑定与权限'}
+      </button>
+
+      {advanced && (
+        <div className="advanced-box">
+          <div className="advanced-title">设备绑定（可选，不匹配将明确拒绝）</div>
+          <div className="field-grid">
+            <div className="field">
+              <label>公钥指纹（强约束）</label>
+              <input
+                placeholder="sha256 hex，可留空"
+                value={binding.fingerprint ?? ''}
+                onChange={(e) => setBinding((b) => ({ ...b, fingerprint: e.target.value }))}
+              />
+            </div>
+            <div className="field">
+              <label>设备名称（弱约束，自报）</label>
+              <input
+                placeholder="例如 教室平板"
+                value={binding.name ?? ''}
+                onChange={(e) => setBinding((b) => ({ ...b, name: e.target.value }))}
+              />
+            </div>
+            <div className="field">
+              <label>平台（弱约束，自报）</label>
+              <input
+                placeholder="android / windows"
+                value={binding.platform ?? ''}
+                onChange={(e) => setBinding((b) => ({ ...b, platform: e.target.value }))}
+              />
+            </div>
+            <div className="field">
+              <label>网络类型</label>
+              <select
+                value={binding.netType ?? ''}
+                onChange={(e) => setBinding((b) => ({ ...b, netType: e.target.value || undefined }))}
+              >
+                <option value="">不限</option>
+                <option value="lan">局域网</option>
+                <option value="tailscale">Tailscale</option>
+                <option value="zerotier">ZeroTier</option>
+                <option value="easytier">EasyTier</option>
+                <option value="wireguard">WireGuard</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>网段（强约束）</label>
+              <input
+                placeholder="例如 192.168.1.0/24"
+                value={binding.subnet ?? ''}
+                onChange={(e) => setBinding((b) => ({ ...b, subnet: e.target.value }))}
+              />
+            </div>
+          </div>
+
+          <div className="advanced-title" style={{ marginTop: 12 }}>
+            临时权限（被控端会再次校验）
+          </div>
+          <div className="field">
+            <select value={preset} onChange={(e) => setPreset(e.target.value as PermissionPreset)}>
+              <option value="status">仅查看状态</option>
+              <option value="cast">仅投屏</option>
+              <option value="input">仅远控</option>
+              <option value="file">仅文件</option>
+              <option value="clipboard">仅剪贴板（当前版本未实现）</option>
+              <option value="cli">仅 CLI（当前版本未实现）</option>
+              <option value="full">完整权限</option>
+              <option value="custom">自定义</option>
+            </select>
+          </div>
+          {preset === 'custom' && (
+            <div className="perm-list">
+              {([...IMPLEMENTED_CAPABILITIES, ...RESERVED_CAPABILITIES] as Capability[]).map((cap) => {
+                const reserved = RESERVED_CAPABILITIES.includes(cap)
+                const checked = custom.includes(cap)
+                return (
+                  <label key={cap} className={`perm-item${reserved ? ' reserved' : ''}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        setCustom((list) => (e.target.checked ? [...list, cap] : list.filter((c) => c !== cap)))
+                      }
+                    />
+                    <span>{CAPABILITY_LABELS[cap]}</span>
+                    {reserved && <span className="muted small">当前版本未实现，授予后不生效</span>}
+                  </label>
+                )
+              })}
+            </div>
+          )}
+          {preset !== 'full' && (
+            <div className="section-hint">
+              受限权限仅在本次配对建立时下发；被控端对每条指令再校验，隐藏 UI 不放行。
+            </div>
+          )}
+          {note && <div className="section-hint" style={{ color: 'var(--error)' }}>{note}</div>}
+        </div>
+      )}
 
       <div className="addr-chip">
         <WifiIcon size={15} />
@@ -327,7 +565,42 @@ function PairCard({ state }: { state: AppState }) {
           ))}
         </div>
       )}
-      <div className="section-hint">连接码 5 分钟内有效，每次刷新后旧码立即作废。</div>
+
+      <div className="records-box">
+        <div className="advanced-title">连接码记录（最近 8 条）</div>
+        {state.pairingCodes.slice(0, 8).map((c) => (
+          <div className="record-row" key={c.codeId}>
+            <span className={`state-badge ${c.state}`}>{CODE_STATE_TEXT[c.state]?.label ?? c.state}</span>
+            <span className="record-code">{c.code ?? '已失效'}</span>
+            <span className="record-meta">
+              {c.ttlMode === 'today' ? '今日' : c.ttlMode} · {c.permEffective.length} 项能力
+              {c.binding ? ' · 有绑定' : ''}
+            </span>
+            <span className="record-time">{formatClock(c.createdAt)}</span>
+            {(c.state === 'pending' || c.state === 'claiming') && (
+              <button className="btn text small" onClick={() => void api.codeRevoke(c.codeId)}>
+                作废
+              </button>
+            )}
+          </div>
+        ))}
+        {state.accessRecords.slice(0, 6).map((r) => (
+          <div className="record-row attempt" key={r.auditId}>
+            <span className={`state-badge ${r.result === 'success' ? 'used' : 'failed'}`}>
+              {RECORD_RESULT_TEXT[r.result] ?? r.result}
+            </span>
+            <span className="record-meta">
+              {r.deviceName ?? '未知设备'} · {r.platform ?? '-'} · {r.netType ?? '未知网络'}
+              {r.failReason ? ` · ${r.failReason}` : ''}
+            </span>
+            <span className="record-time">{formatClock(r.startedAt)}</span>
+          </div>
+        ))}
+      </div>
+
+      <div className="section-hint">
+        连接码可选 5/10/20 分钟或今日有效；成功配对后单次码立即失效，不影响已建立会话。
+      </div>
       <div className="section-hint">
         若手机搜索不到或连接超时，请在 Windows 防火墙中允许「枫连」访问专用网络（TCP 47651/47653/47654、UDP 5353/47652）。
       </div>
@@ -348,6 +621,19 @@ function DevicesCard({
 }) {
   const connectedIds = new Set(state.connected.map((c) => c.deviceId))
   const paired = state.devices.filter((d) => !connectedIds.has(d.deviceId))
+  const [grantTarget, setGrantTarget] = useState<DeviceRecord | null>(null)
+
+  const recordOf = (id: string): DeviceRecord | undefined => state.devices.find((d) => d.deviceId === id)
+  const permText = (id: string): string => {
+    const perm = recordOf(id)?.perm
+    if (!perm) return '完整权限（旧版）'
+    if (perm.length === 0) return '已撤销'
+    return perm.map((c) => CAPABILITY_LABELS[c]).join('、')
+  }
+  const revoke = async (deviceId: string, disconnect: boolean): Promise<void> => {
+    const res = await api.grantRevoke(deviceId, disconnect)
+    if (!res.ok) window.alert(res.message ?? '撤销授权失败')
+  }
 
   return (
     <section className="card">
@@ -390,8 +676,36 @@ function DevicesCard({
                 已连接 · {c.ip}
                 {c.latencyMs !== undefined ? ` · 延迟 ${c.latencyMs} ms` : ''}
               </div>
+              <div className="device-perm">权限：{permText(c.deviceId)}</div>
             </div>
             <div className="row-actions">
+              <button
+                className="btn text small"
+                onClick={() => setGrantTarget(recordOf(c.deviceId) ?? { deviceId: c.deviceId, name: c.name, platform: c.platform, publicKey: '', pairedAt: 0, lastSeenAt: 0 })}
+                title="修改该设备的临时权限"
+              >
+                权限
+              </button>
+              <button
+                className="btn text small"
+                onClick={() => {
+                  if (window.confirm('仅撤销授权（不断开）？\n\n当前会话会保留，但投屏/文件/远控等能力指令将被拒绝。')) {
+                    void revoke(c.deviceId, false)
+                  }
+                }}
+                title="撤销临时授权但保留当前会话"
+              >
+                仅撤销
+              </button>
+              <button
+                className="btn text small danger-text"
+                onClick={() => {
+                  if (window.confirm('撤销授权并立即断开该设备？')) void revoke(c.deviceId, true)
+                }}
+                title="撤销授权并断开当前会话"
+              >
+                撤销并断开
+              </button>
               <button
                 className="btn text small"
                 onClick={() => void api.disconnectDevice(c.deviceId)}
@@ -412,8 +726,22 @@ function DevicesCard({
               <div className="device-sub">
                 上次连接 {formatClock(d.lastSeenAt)} · {d.platform}
               </div>
+              <div className="device-perm">权限：{permText(d.deviceId)}</div>
             </div>
             <div className="row-actions">
+              <button className="btn text small" onClick={() => setGrantTarget(d)} title="修改该设备的临时权限">
+                权限
+              </button>
+              <button
+                className="btn text small danger-text"
+                onClick={() => {
+                  if (window.confirm('撤销该设备的授权？\n\n撤销后重连会被拒绝，需要重新配对。')) {
+                    void revoke(d.deviceId, true)
+                  }
+                }}
+              >
+                撤销授权
+              </button>
               <button className="icon-btn" title="重命名" onClick={() => onRename(d)}>
                 <EditIcon />
               </button>
@@ -424,7 +752,68 @@ function DevicesCard({
           </div>
         ))}
       </div>
+      {grantTarget && <GrantDialog device={grantTarget} onClose={() => setGrantTarget(null)} />}
     </section>
+  )
+}
+
+/* ------------------------------ 权限编辑 ------------------------------ */
+
+function GrantDialog({ device, onClose }: { device: DeviceRecord; onClose: () => void }) {
+  const [perm, setPerm] = useState<Capability[]>(
+    device.perm ? [...device.perm] : [...IMPLEMENTED_CAPABILITIES]
+  )
+  const [busy, setBusy] = useState(false)
+  const toggle = (cap: Capability): void => {
+    setPerm((list) => {
+      const next = list.includes(cap) ? list.filter((c) => c !== cap) : [...list, cap]
+      // 与协议一致：status.view 必有；remote.input 依赖 screen.cast
+      if (!next.includes('status.view')) next.push('status.view')
+      if (next.includes('remote.input') && !next.includes('screen.cast')) next.push('screen.cast')
+      return next
+    })
+  }
+  const save = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      const res = await api.grantUpdate(device.deviceId, perm)
+      if (!res.ok) {
+        window.alert(res.message ?? '保存失败')
+        return
+      }
+      onClose()
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="scrim">
+      <div className="dialog" style={{ width: 440 }}>
+        <h2>修改权限</h2>
+        <p>仅影响该设备；被控端会对每条指令再次校验，隐藏 UI 不会放行。</p>
+        <div className="perm-list" style={{ marginTop: 12 }}>
+          {([...IMPLEMENTED_CAPABILITIES, ...RESERVED_CAPABILITIES] as Capability[]).map((cap) => {
+            const reserved = RESERVED_CAPABILITIES.includes(cap)
+            return (
+              <label key={cap} className={`perm-item${reserved ? ' reserved' : ''}`}>
+                <input type="checkbox" checked={perm.includes(cap)} disabled={reserved} onChange={() => toggle(cap)} />
+                <span>{CAPABILITY_LABELS[cap]}</span>
+                {reserved && <span className="muted small">当前版本未实现，授予后不生效</span>}
+              </label>
+            )
+          })}
+        </div>
+        <div className="dialog-actions">
+          <button className="btn text" onClick={onClose}>
+            取消
+          </button>
+          <button className="btn filled" disabled={busy} onClick={() => void save()}>
+            <CheckIcon />
+            保存
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -833,14 +1222,15 @@ function UpdateLogDialog({ version, onClose }: { version: string; onClose: () =>
         </div>
         <h2>枫连 v{version} 更新日志</h2>
         <p>
-          <b>本次更新：[投屏稳定性与批注体验修复]</b>
+          <b>本次更新：[连接码安全增强、连接质量面板与一键诊断包]</b>
         </p>
         <ul style={{ margin: '10px 0 0', paddingLeft: 20, lineHeight: 1.75, fontSize: 13 }}>
-          <li>修复 Android 14+ 自动码率（ABR）下重建 VirtualDisplay 导致的闪退/投屏中断；ABR 改为仅动态调整码率，不再切换分辨率。</li>
-          <li>Android 14+ 旋转屏幕或编码器异常时安全结束本次投屏并提示重新发起，不再触发系统异常。</li>
-          <li>手机端投屏卡片标题移除「低延迟 RTP」字样；「断开连接」按钮恢复生效。</li>
-          <li>Windows 投影窗口的指针/画笔/橡皮/聚光/放大/清屏/冻结/截图全部收纳到右侧可展开侧边栏，非最大化时不再挤压画面。</li>
-          <li>画笔等批注工具适配触控与触控笔：连续绘制、单点圆点、多指不串线；两端请同时升级到 v0.2.1。</li>
+          <li>连接码支持 5/10/20 分钟与「今日内」四档有效期、单次使用、设备绑定（指纹/网段/网络类型/平台/名称）与手动作废。</li>
+          <li>新增临时权限（仅查看状态/仅投屏/仅远控/仅文件/仅剪贴板/仅 CLI/完整权限），由电脑端对每条指令再次校验；设备卡片可随时修改或撤销授权。</li>
+          <li>新增连接记录：创建时间、有效期、状态、绑定条件、来源网络、失败原因与各阶段耗时；日志不含完整连接码与密钥。</li>
+          <li>投屏时显示连接质量面板：延迟/抖动/丢包/带宽/帧率/分辨率/编解码与渲染耗时、UDP 重传与分片、网络类型与网段；无法测量的指标显示「不可用」，并支持手动恢复画质。</li>
+          <li>设置页可一键导出脱敏诊断包（ZIP），支持复制摘要与可选 https 上传；日志自动轮转。</li>
+          <li>兼容性：控制协议仍为 proto=1，新字段全部可选；Android 端可继续使用旧版本，但限时/受限权限等新能力需两端同步升级后体验完整。</li>
         </ul>
         <div className="warn-box" style={{ marginTop: 14 }}>
           电脑投屏到手机为实验性功能，不稳定性巨大，不建议现阶段投入生产环境。
@@ -1194,6 +1584,8 @@ function SettingsDialog({ state, onClose }: { state: AppState; onClose: () => vo
           </div>
         </div>
 
+        <DiagnosticsSection state={state} />
+
         <div className="settings-section">
           <div className="settings-section-title">ClassIsland</div>
           <ToggleRow
@@ -1280,6 +1672,123 @@ function WindowPickDialog({
           </button>
         </div>
       </div>
+    </div>
+  )
+}
+
+/* ------------------------------ 诊断与日志 ------------------------------ */
+
+function DiagnosticsSection({ state }: { state: AppState }) {
+  const [url, setUrl] = useState(state.settings.diagUploadUrl)
+  const [info, setInfo] = useState<{ totalBytes: number; files: { stream: string; size: number; maxBytes: number }[] } | null>(null)
+  const [busy, setBusy] = useState('')
+  const [msg, setMsg] = useState('')
+
+  const refresh = useCallback(() => {
+    void api.logInfo().then(setInfo)
+  }, [])
+
+  useEffect(() => {
+    refresh()
+  }, [refresh])
+
+  const exportDiag = async (): Promise<void> => {
+    setBusy('export')
+    setMsg('')
+    try {
+      const res = await api.diagExport()
+      setMsg(res.ok ? `诊断包已保存：${res.path}` : res.message ?? '导出失败')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const copySummary = async (): Promise<void> => {
+    setBusy('copy')
+    try {
+      const res = await api.diagCopySummary()
+      setMsg(res.message ?? (res.ok ? '摘要已复制' : '复制失败'))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const saveUrl = async (): Promise<void> => {
+    if (url && !url.startsWith('https://')) {
+      setMsg('为保护隐私，上传地址必须以 https:// 开头。')
+      return
+    }
+    await api.updateSettings({ diagUploadUrl: url.trim() })
+    setMsg('上传配置已保存。')
+  }
+
+  const upload = async (): Promise<void> => {
+    if (!window.confirm(`将把脱敏后的诊断包上传到：\n${url}\n\n包内不含连接码、密钥、token、文件内容；IP 默认掩码。继续？`)) return
+    setBusy('upload')
+    try {
+      const res = await api.diagUpload()
+      setMsg(res.message ?? (res.ok ? '上传成功' : '上传失败'))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const clearLogs = async (): Promise<void> => {
+    if (!window.confirm('清空本机日志文件？诊断包历史记录不受影响。')) return
+    await api.logClear()
+    refresh()
+    setMsg('日志已清空。')
+  }
+
+  return (
+    <div className="settings-section">
+      <div className="settings-section-title">诊断与日志</div>
+      <div className="setting-row">
+        <div className="setting-meta">
+          <div className="setting-title">导出诊断包</div>
+          <div className="setting-sub">
+            ZIP 包含版本、系统、网络、配对、会话、日志、崩溃索引、质量与配置摘要；已做字段级脱敏。
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button className="btn filled small" disabled={busy !== ''} onClick={() => void exportDiag()}>
+            {busy === 'export' ? '导出中…' : '导出 ZIP'}
+          </button>
+          <button className="btn tonal small" disabled={busy !== ''} onClick={() => void copySummary()}>
+            {busy === 'copy' ? '生成中…' : '复制摘要'}
+          </button>
+        </div>
+      </div>
+      <ToggleRow
+        title="诊断包包含完整 IP"
+        sub="默认关闭（IP 掩码为 a.b.*.*）；仅在定位网络问题时临时开启"
+        on={state.settings.diagIncludeFullIp}
+        onChange={(v) => void api.updateSettings({ diagIncludeFullIp: v })}
+      />
+      <div className="setting-row">
+        <div className="setting-meta">
+          <div className="setting-title">可选上传地址</div>
+          <div className="setting-sub">留空则隐藏上传按钮；仅接受 https，上传前会再次确认。</div>
+        </div>
+        <div className="field" style={{ width: 260, display: 'flex', gap: 6 }}>
+          <input value={url} placeholder="https://example.com/diag" onChange={(e) => setUrl(e.target.value)} />
+          <button className="btn text small" onClick={() => void saveUrl()}>
+            保存
+          </button>
+        </div>
+      </div>
+      <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+        <button className="btn tonal small" disabled={!url || busy !== ''} onClick={() => void upload()}>
+          {busy === 'upload' ? '上传中…' : '上传诊断包'}
+        </button>
+        <button className="btn text small" onClick={() => void clearLogs()}>
+          清空日志
+        </button>
+      </div>
+      <div className="section-hint">
+        日志占用 {info ? formatBytes(info.totalBytes) : '—'}；app.log / cast-stats.log 轮转上限 8MB×5，cast-sdp.log 4MB×2，写入前自动脱敏。
+      </div>
+      {msg && <div className="section-hint" style={{ color: 'var(--primary)' }}>{msg}</div>}
     </div>
   )
 }

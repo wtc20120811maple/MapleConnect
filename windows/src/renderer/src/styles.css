@@ -951,3 +951,275 @@ input {
     overflow-y: auto;
   }
 }
+
+/* ---------------- v0.3：连接码有效期 / 权限 / 记录 ---------------- */
+
+.ttl-seg {
+  display: flex;
+  gap: 6px;
+  margin: 10px 0 4px;
+  padding: 3px;
+  background: var(--surface-container, rgba(0, 0, 0, 0.04));
+  border-radius: 10px;
+}
+.ttl-seg .seg {
+  flex: 1;
+  border: none;
+  background: transparent;
+  border-radius: 8px;
+  padding: 6px 4px;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  cursor: pointer;
+}
+.ttl-seg .seg.active {
+  background: var(--primary);
+  color: #fff;
+  font-weight: 600;
+}
+
+.code-state-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 22px 12px;
+  margin: 12px 0;
+  border-radius: 14px;
+  border: 1px dashed var(--outline, rgba(0, 0, 0, 0.16));
+}
+.state-hint {
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  text-align: center;
+  max-width: 300px;
+}
+.state-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: rgba(0, 0, 0, 0.06);
+  color: var(--on-surface-variant);
+  white-space: nowrap;
+}
+.state-badge.pending,
+.state-badge.claiming {
+  background: rgba(52, 168, 83, 0.14);
+  color: #1e7b3c;
+}
+.state-badge.used {
+  background: rgba(0, 0, 0, 0.07);
+  color: #5f6368;
+}
+.state-badge.expired {
+  background: rgba(249, 171, 0, 0.16);
+  color: #a06800;
+}
+.state-badge.revoked,
+.state-badge.failed {
+  background: rgba(217, 48, 37, 0.13);
+  color: #b3261e;
+}
+.state-badge.binding_mismatch {
+  background: rgba(230, 81, 0, 0.16);
+  color: #b23c00;
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 2px;
+}
+
+.advanced-box {
+  margin: 8px 0;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--surface-container-low, rgba(0, 0, 0, 0.03));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.advanced-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.field-grid .field label {
+  display: block;
+  font-size: 11px;
+  color: var(--on-surface-variant);
+  margin-bottom: 4px;
+}
+
+.perm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.perm-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.perm-item.reserved {
+  opacity: 0.6;
+}
+
+.records-box {
+  margin-top: 12px;
+  border-top: 1px solid var(--outline, rgba(0, 0, 0, 0.08));
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.record-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding: 4px 0;
+  border-bottom: 1px dashed rgba(0, 0, 0, 0.06);
+}
+.record-row.attempt .state-badge {
+  background: rgba(0, 0, 0, 0.05);
+}
+.record-code {
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  letter-spacing: 1px;
+}
+.record-meta {
+  flex: 1;
+  color: var(--on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.record-time {
+  color: var(--on-surface-variant);
+  font-size: 11px;
+}
+
+.device-perm {
+  font-size: 11.5px;
+  color: var(--on-surface-variant);
+  margin-top: 2px;
+}
+.danger-text {
+  color: var(--error, #b3261e);
+}
+
+/* ---------------- v0.3：连接质量面板 ---------------- */
+
+.quality-card .card-header {
+  align-items: center;
+}
+.quality-badge {
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(0, 0, 0, 0.06);
+}
+.quality-badge.good {
+  background: rgba(52, 168, 83, 0.16);
+  color: #1e7b3c;
+}
+.quality-badge.degraded {
+  background: rgba(249, 171, 0, 0.18);
+  color: #8a5a00;
+}
+.quality-badge.bad {
+  background: rgba(217, 48, 37, 0.14);
+  color: #b3261e;
+}
+
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+.metric {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-container-low, rgba(0, 0, 0, 0.03));
+}
+.metric-label {
+  font-size: 10.5px;
+  color: var(--on-surface-variant);
+  margin-bottom: 2px;
+}
+.metric-value {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.metric.na .metric-value {
+  color: var(--on-surface-variant);
+  font-weight: 500;
+  font-size: 12.5px;
+}
+
+.spark-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin: 6px 0 10px;
+  color: var(--primary);
+}
+.spark-label {
+  font-size: 11px;
+  color: var(--on-surface-variant);
+  margin-bottom: 2px;
+}
+.spark {
+  width: 100%;
+  height: 34px;
+  display: block;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.03);
+}
+.spark.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  color: var(--on-surface-variant);
+}
+
+.diag-box {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 12px;
+  background: rgba(0, 0, 0, 0.04);
+}
+.diag-box.degraded,
+.diag-box.port_blocked,
+.diag-box.virtual_nic_anomaly {
+  background: rgba(249, 171, 0, 0.14);
+  color: #7a5000;
+}
+.diag-box.network_unreachable,
+.diag-box.auth_failed,
+.diag-box.media_negotiation_failed,
+.diag-box.pairing_invalid {
+  background: rgba(217, 48, 37, 0.1);
+  color: #9c1c15;
+}
+.diag-box.healthy {
+  background: rgba(52, 168, 83, 0.12);
+  color: #1e7b3c;
+}

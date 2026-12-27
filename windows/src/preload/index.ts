@@ -75,6 +75,7 @@ const api: RendererApi = {
     rttMs: number
     jitterMs?: number
     decodeMs?: number
+    renderMs?: number
   }) => ipcRenderer.send('cast:stats', p),
   castInput: (p: Record<string, unknown> & { castId: string; kind: string }) => ipcRenderer.send('cast:input', p),
   castTelemetry: (p: {
@@ -105,7 +106,22 @@ const api: RendererApi = {
   onClassState: (cb) => subscribe<import('@shared/types').ClassUiState>('class:state', cb),
   captureError: (p: { castId: string; message: string }) => ipcRenderer.send('capture:error', p),
   captureP2pFailed: (p: { castId: string }) => ipcRenderer.send('capture:p2p-failed', p),
-  getCastId: () => new URLSearchParams(window.location.search).get('castId')
+  getCastId: () => new URLSearchParams(window.location.search).get('castId'),
+
+  // ---- v0.3 ----
+  codeCreate: (opts) => ipcRenderer.invoke('access:codeCreate', opts),
+  codeRevoke: (codeId: string) => ipcRenderer.invoke('access:codeRevoke', codeId) as Promise<boolean>,
+  recordsList: (limit?: number) => ipcRenderer.invoke('access:records', limit),
+  grantUpdate: (deviceId: string, perm) => ipcRenderer.invoke('access:grantUpdate', deviceId, perm),
+  grantRevoke: (deviceId: string, disconnect: boolean) =>
+    ipcRenderer.invoke('access:grantRevoke', deviceId, disconnect),
+  qualityGet: () => ipcRenderer.invoke('quality:get'),
+  qualityRestore: () => ipcRenderer.invoke('quality:restore'),
+  diagExport: () => ipcRenderer.invoke('diag:export'),
+  diagCopySummary: () => ipcRenderer.invoke('diag:copySummary'),
+  diagUpload: () => ipcRenderer.invoke('diag:upload'),
+  logInfo: () => ipcRenderer.invoke('log:info'),
+  logClear: () => ipcRenderer.invoke('log:clear') as Promise<void>
 }
 
 contextBridge.exposeInMainWorld('desktop', {

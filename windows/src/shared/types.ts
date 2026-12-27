@@ -1,10 +1,39 @@
-export const PORTS = {
+import type {
+  AccessRecord,
+  BindingRule,
+  Capability,
+  CodeTtlMode,
+  CodeView,
+  PermissionPreset
+} from './accessTypes'
+import type { QualitySample } from './qualityTypes'
+
+export const PORTS: {
+  control: number
+  beacon: number
+  data: number
+  castUdp: number
+  localBridge: number
+} = {
   control: 47651,
   beacon: 47652,
   data: 47653,
   castUdp: 47655,
   localBridge: 47672
-} as const
+}
+
+/**
+ * 仅开发/测试用的端口偏移（本机双实例联调）。
+ * 正式安装包不调用：打包后 `app.isPackaged` 为 true，入口会忽略该参数。
+ */
+export function applyPortOffset(offset: number): void {
+  if (!Number.isFinite(offset) || offset <= 0) return
+  PORTS.control += offset
+  PORTS.beacon += offset
+  PORTS.data += offset
+  PORTS.castUdp += offset
+  PORTS.localBridge += offset
+}
 
 export const PROTO_VERSION = 1
 export const CODE_TTL_SECONDS = 300
@@ -20,6 +49,10 @@ export interface DeviceRecord {
   lastSeenAt: number
   autoAcceptFile?: boolean
   autoAcceptCast?: boolean
+  /** 该设备当前生效的能力（缺省视为旧版全权） */
+  perm?: Capability[]
+  grantId?: string
+  grantSource?: 'code' | 'operator' | 'legacy'
 }
 
 export interface Settings {
@@ -47,6 +80,14 @@ export interface Settings {
   minimizeToTray: boolean
   /** 最近一次展示过更新日志的版本号，用于只在首次打开新版本时显示更新日志 */
   lastSeenVersion: string
+  /** 新建连接码的默认有效期档位 */
+  codeDefaultTtl: CodeTtlMode
+  /** 可选诊断包上传地址（空 = 关闭上传）；仅接受 https */
+  diagUploadUrl: string
+  /** 诊断包是否包含完整 IP（默认 false，即掩码） */
+  diagIncludeFullIp: boolean
+  /** 单个日志文件轮转上限（MB） */
+  logMaxMb: number
 }
 
 export type ConnState = 'online' | 'idle'
@@ -118,6 +159,12 @@ export interface AppState {
   transfers: TransferInfo[]
   settings: Settings
   mdnsRunning: boolean
+  /** 最近的连接码（含状态，最多 20 条） */
+  pairingCodes: CodeView[]
+  /** 最近的连接尝试记录（本地审计，IP 为全量，导出时掩码） */
+  accessRecords: AccessRecord[]
+  /** 当前投屏会话的质量样本（无会话时为 null） */
+  quality: QualitySample | null
 }
 
 export interface ClassUiState {
@@ -216,6 +263,15 @@ export interface CastNetStats {
   framesCompleted: number
   framesDropped: number
   keyframeRequests: number
+  /** 以下为 v0.3 可选指标；缺失/不可测量时为 undefined，UI 显示「不可用」 */
+  decodeMs?: number
+  renderMs?: number
+  connectMs?: number
+  reconnects?: number
+  fragRecv?: number
+  netType?: string
+  subnet?: string
+  diagCode?: string
 }
 
 export interface CaptureSourceInfo {
@@ -284,6 +340,8 @@ export interface RendererApi {
     jitterMs?: number
     /** 接收端解码耗时（毫秒，来自 inbound-rtp.totalDecodeTime） */
     decodeMs?: number
+    /** 渲染耗时（毫秒，WebGL 上传 + 绘制） */
+    renderMs?: number
   }): void
   castInput(p: Record<string, unknown> & { castId: string; kind: string }): void
   castTelemetry(p: {
@@ -317,6 +375,25 @@ export interface RendererApi {
   /** 采集端 WebRTC 打洞失败（无可用直连候选/中继） */
   captureP2pFailed(p: { castId: string }): void
   getCastId(): string | null
+
+  // ---- v0.3：连接码安全增强 / 连接质量面板 / 诊断包 ----
+  codeCreate(opts: {
+    ttlMode?: CodeTtlMode
+    binding?: BindingRule
+    preset?: PermissionPreset
+    permissions?: Capability[]
+  }): Promise<CodeView | null>
+  codeRevoke(codeId: string): Promise<boolean>
+  recordsList(limit?: number): Promise<AccessRecord[]>
+  grantUpdate(deviceId: string, perm: Capability[]): Promise<{ ok: boolean; message?: string }>
+  grantRevoke(deviceId: string, disconnect: boolean): Promise<{ ok: boolean; message?: string }>
+  qualityGet(): Promise<QualitySample | null>
+  qualityRestore(): Promise<{ ok: boolean; message?: string }>
+  diagExport(): Promise<{ ok: boolean; path?: string; message?: string }>
+  diagCopySummary(): Promise<{ ok: boolean; message?: string }>
+  diagUpload(): Promise<{ ok: boolean; message?: string }>
+  logInfo(): Promise<{ totalBytes: number; files: { stream: string; size: number; maxBytes: number }[] }>
+  logClear(): Promise<void>
 }
 
 export interface DesktopBridge {

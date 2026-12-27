@@ -2,6 +2,7 @@
 
 > 端口为默认值，需双方保持一致。
 > 支持 Windows（接收端/主控端）与 Android。v0.2 起手机 → 电脑投屏使用自研 RTP/UDP 媒体面；其余控制、配对、文件、LocalBridge 协议保持 v0.1 兼容。
+> v0.3 新增连接码状态/绑定/权限、质量遥测与诊断相关字段，**全部为可选字段**，`proto` 仍为 1；缺失时按第 8 节安全默认值处理。详见 [access-control.md](access-control.md)、[diagnostics.md](diagnostics.md)。
 
 ## 1. 端口
 
@@ -27,7 +28,7 @@
 - 会话内所有控制消息为 AES-256-GCM 信封（文本帧）：
   {"e":1,"n":"<12B nonce b64>","d":"<密文 b64>"}，AAD=fengli-ctl。明文为 JSON 消息，必须携带单调递增 seq。
 - 文件数据密钥：HKDF-SHA256(sessionKey, salt=utf8("fengli-v1:"+sessionId), info="fengli-file|"+taskId, 32B)（每任务一把，帧头携带 fileIdx）。
-- 连接码：6 位数字，300 秒有效；同一来源 5 次失败后锁定 60 秒。
+- 连接码：6 位数字；v0.3 起支持 5/10/20 分钟与「今天内（本地 23:59:59）」四档有效期、单次使用、设备绑定、手动作废与临时权限。同一来源 5 次错误后锁定 60 秒，绑定条件连续 10 次不匹配锁定 5 分钟。码值只存哈希，详见 [access-control.md](access-control.md)。
 - **投屏媒体面不加密**：RTP、探针与反馈为 UDP 明文，只校验 64 位随机会话令牌（见第 5 节）。媒体面的机密性/完整性不在当前版本保证范围内，只应用于可信局域网。
 
 ## 3. 握手（明文 JSON 文本帧）
@@ -37,8 +38,11 @@
 ~~~json
 {"t":"hello","proto":1,"deviceId":"<16hex>","name":"我的手机","platform":"android",
  "pub":"<SPKI b64>","eph":"<ECDH 公钥 SPKI b64>","dataPort":47654,
+ "caps":["perm-v1","quality-v1"],
  "ts":1733900000000,"sig":"<ECDSA(phoneKey, 'fengli-hello|'+deviceId+'|'+eph+'|'+ts) b64>"}
 ~~~
+
+`caps` 为 v0.3 可选能力标签，仅用于展示与日志，**不参与任何安全判定**；旧客户端缺失时忽略。
 
 ts 为毫秒级 Unix 时间戳，双方允许 ±5 分钟时钟偏差；超出范围电脑将拒绝连接。
 
@@ -47,10 +51,15 @@ ts 为毫秒级 Unix 时间戳，双方允许 ±5 分钟时钟偏差；超出范
 ~~~json
 {"t":"hello.ok","proto":1,"session":"<sid>","name":"书房电脑","platform":"windows",
  "deviceId":"<16hex>","pub":"<SPKI b64>","eph":"<ECDH 公钥 SPKI b64>","dataPort":47653,
- "sig":"<ECDSA(pcKey, 'fengli-ok|'+sid+'|'+eph+'|'+phoneEph) b64>"}
+ "sig":"<ECDSA(pcKey, 'fengli-ok|'+sid+'|'+eph+'|'+phoneEph) b64>",
+ "hostCaps":["perm-v1","quality-v1","code-meta-v1","diag-v1"],
+ "sessionInfo":{"perm":["status.view","screen.cast"],"permRequested":["status.view","screen.cast"],
+   "grantId":"<id>","codeId":"<id>","expiresAt":"2026-12-12T12:05:00Z"}}
 ~~~
 
 未知设备：{"t":"need_code","challenge":"<16B b64>"}
+
+已配对但授权被撤销（v0.3）：`{"t":"reject","reason":"revoked","message":"该设备的授权已被撤销，请在电脑端重新生成连接码并重新配对。"}`，随后断开；手机不得自动重试配对。
 
 手机提交连接码：
 
@@ -68,7 +77,16 @@ ts 为毫秒级 Unix 时间戳，双方允许 ±5 分钟时钟偏差；超出范
  "sig":"<ECDSA(pcKey, 'fengli-ok|'+sid+'|'+eph+'|'+phoneEph) b64>"}
 ~~~
 
-失败：{"t":"pair.result","ok":false,"reason":"bad_code|locked|denied|expired|busy","message":"用户可读文案"}
+失败：
+~~~json
+{"t":"pair.result","ok":false,"reason":"bad_code|locked|denied|expired|busy|revoked|used|binding_mismatch|rate_limited|signature|bad_state",
+ "message":"用户可读文案",
+ "detail":{"constraint":"fingerprint|subnet|netType|platform|name","expected":"<期望>","actual":"<实际>","strength":"strong|medium|weak"}}
+~~~
+`detail` 仅 `binding_mismatch` / `rate_limited` 携带。旧客户端只读 `message`，新增 `reason` 不会导致解析失败。
+
+成功时 `pair.result` 与 `hello.ok` 一样携带 `hostCaps` 与 `sessionInfo`：
+`sessionInfo.perm` 为**实际生效**能力（预留的 `clipboard`/`cli` 不会出现），`sessionInfo.warn={reason:"perm_limited"}` 表示部分请求权限当前版本未实现。
 
 握手完成后所有消息为加密信封。hello.ok / pair.result 中的公钥必须与手机记录一致，否则断开。
 
@@ -101,7 +119,10 @@ ts 为毫秒级 Unix 时间戳，双方允许 ±5 分钟时钟偏差；超出范
 | file.finish | 发送方 → 接收方 | taskId, shas:[{idx, sha256}]（每文件一条） |
 | file.verified | 接收方 → 发送方 | taskId, ok, message? |
 | file.cancel | 双向 | taskId, reason |
-| session.kick | 电脑 → 手机 | reason（电脑主动断开该会话） |
+| session.kick | 电脑 → 手机 | reason, code?（`perm_revoked`\|`code_revoked`\|`security_violation`） |
+| perm.update | 电脑 → 手机 | perm, permRequested?, grantId, reason:"operator_change"\|"revoked", effectiveAt（v0.3；旧客户端忽略） |
+| cast.abr_restore | 电脑 → 手机 | castId（请求按既有 ABR 逻辑恢复画质，不改变算法参数） |
+| sender.stats | 手机 → 电脑 | castId?, fps?, kbps?, targetKbps?, encodeMs?, resends?, fragSent?（可选遥测，缺失即「不可用」） |
 
 seq 为每条加密消息的单调序号（接收方丢弃重复/回退消息）。
 
@@ -231,7 +252,8 @@ seq 为每条加密消息的单调序号（接收方丢弃重复/回退消息）
 
 | 方法 | 路径 | 说明 |
 | ---- | ---- | ---- |
-| GET | /v1/status | 服务/客户端/组件状态、连接码、过期时间、已连接设备数 |
+| GET | /v1/status | 服务/客户端/组件状态、连接码、码状态、过期时间、已连接设备数、权限摘要、最近配对结果 |
+| GET | /v1/access/records?limit=20 | 只读连接记录（不含 IP/指纹/码值），v0.3 新增 |
 | GET | /v1/pairing-code | 连接码、过期时间、refreshNonce（30s） |
 | POST | /v1/pairing-code/refresh | 需 X-Fengli-CSRF: <refreshNonce> 与 Content-Type: application/json |
 | GET | /v1/events | SSE status 事件（状态/连接码变化推送） |
@@ -246,16 +268,29 @@ seq 为每条加密消息的单调序号（接收方丢弃重复/回退消息）
 
 ~~~json
 {
-  "service": "fengli-localbridge", "version": 1,
+  "service": "fengli-localbridge", "version": 2,
   "clientRunning": true, "componentEnabled": true, "connectedDevices": 1,
   "pairingCode": "482916", "expiresAt": "2026-12-12T12:05:00Z",
+  "bridgeVersion": 2,
+  "codeState": "pending|used|expired|revoked|binding_mismatch|failed|disabled|none",
+  "codeHint": "••••••", "codeExpiresAt": "2026-12-12T12:05:00Z", "activeCodes": 1,
+  "lastPairResult": {"result":"binding_mismatch","at":"2026-12-12T11:59:00Z",
+    "deviceNameMasked":"小*…","failReason":"platform_mismatch"},
+  "permSummary": ["status.view","screen.cast"],
   "serverTime": "2026-12-12T12:00:00Z"
 }
 ~~~
 
+- 旧字段保持不变；新增字段缺失时插件按"有码=pending、无码=none"回退。
+- `pairingCode` 仅在 `codeState=pending`（或仍有可用码）时非空；`binding_mismatch`/`failed` 也会返回当前码，便于重试。
+- `/v1/access/records` 返回 `{records:[{auditId,codeId,deviceNameMasked,platform,netType,result,failReason,at}]}`，设备名已掩码。
+
 ## 8. 协议版本与兼容性
 
-- 控制握手 proto 仍为 1，加密消息、配对、文件与 LocalBridge 格式不变。
+- 控制握手 proto 仍为 1，加密消息、配对、文件与 LocalBridge 格式保持向后兼容；v0.3 新字段全部可选。
+- 旧 Android 客户端缺失 `sessionInfo`/`caps`/`sender.stats` 时：电脑端按"完整权限、无编码遥测"处理，质量面板对应项显示「不可用」；旧客户端只读 `message`，新增 `pair.result.reason` 安全。
+- 缺失 `grant` 的旧配对设备首次重连时补建 `source:"legacy"` 完整授权；`perm` 为空数组时除 `status.view` 外全部拒绝（fail-closed）。
 - 投屏媒体面的 transport.proto 为 "fengli-rtp"，transport.version 为 1；不匹配时手机拒绝启动投屏并提示升级。
 - 控制面消息都经既有 AES-GCM 加密通道传输，因此 transport.token 不需要额外加密；任何能解密控制信令的对端都已通过设备身份验证。
 - 后续若修改 RTP 头布局、Flags、反馈类型，必须递增 transport.version，并在两端同时发布。
+- `perm.update`、`cast.abr_restore`、`sender.stats` 未知时旧客户端必须忽略（不得断开），这是双向兼容的前提。

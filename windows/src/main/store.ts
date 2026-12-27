@@ -43,7 +43,11 @@ export function defaultSettings(): Settings {
     autoStart: false,
     classIslandEnabled: true,
     minimizeToTray: true,
-    lastSeenVersion: ''
+    lastSeenVersion: '',
+    codeDefaultTtl: '5m',
+    diagUploadUrl: '',
+    diagIncludeFullIp: false,
+    logMaxMb: 8
   }
 }
 
@@ -77,6 +81,13 @@ export class Store {
     settings.turnUrl = typeof settings.turnUrl === 'string' ? settings.turnUrl : ''
     settings.turnUsername = typeof settings.turnUsername === 'string' ? settings.turnUsername : ''
     settings.turnCredential = typeof settings.turnCredential === 'string' ? settings.turnCredential : ''
+    if (!['5m', '10m', '20m', 'today'].includes(settings.codeDefaultTtl)) settings.codeDefaultTtl = '5m'
+    settings.diagUploadUrl = typeof settings.diagUploadUrl === 'string' ? settings.diagUploadUrl : ''
+    settings.diagIncludeFullIp = Boolean(settings.diagIncludeFullIp)
+    settings.logMaxMb =
+      typeof settings.logMaxMb === 'number' && settings.logMaxMb >= 1 && settings.logMaxMb <= 64
+        ? settings.logMaxMb
+        : 8
     this.settings = settings
     this.devices = readJson<DeviceRecord[]>(this.file('devices.json'), [])
     this.transfers = readJson<TransferInfo[]>(this.file('transfers.json'), [])

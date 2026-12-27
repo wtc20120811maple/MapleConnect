@@ -83,15 +83,35 @@ public class FengliStatusComponent : ComponentBase
         Dispatcher.UIThread.Post(() => Render(snapshot));
     }
 
-    private void OnStatusPressed(object? sender, PointerPressedEventArgs e)
+    private async void OnStatusPressed(object? sender, PointerPressedEventArgs e)
     {
         e.Handled = true;
-        client?.LaunchApp();
+        if (client == null) return;
+        if (client.Current.State is BridgeState.Offline or BridgeState.Unauthorized)
+        {
+            client.LaunchApp();
+            return;
+        }
+        // 已连接/等待时点击：生成新连接码（终态后恢复可用）
+        await client.RefreshCodeAsync();
     }
 
     private void Render(BridgeSnapshot snapshot)
     {
         statusText.Text = BridgeVisuals.StatusLabel(snapshot);
-        statusDot.Background = BridgeVisuals.StatusBrush(snapshot.State);
+        var waitingWithState = snapshot.State == BridgeState.Waiting &&
+                               snapshot.CodeState is not (BridgeCodeState.Pending or BridgeCodeState.None);
+        statusDot.Background = waitingWithState
+            ? BridgeVisuals.CodeStateBrush(snapshot.CodeState)
+            : BridgeVisuals.StatusBrush(snapshot.State);
+        var tip = snapshot.State is BridgeState.Offline or BridgeState.Unauthorized
+            ? "点击启动枫连"
+            : "点击生成新的连接码";
+        if (snapshot.LastPairResult is { } last)
+        {
+            var detail = last.FailReason is { Length: > 0 } reason ? $"（{reason}）" : string.Empty;
+            tip += $"\n最近连接：{last.Result}{detail}";
+        }
+        ToolTip.SetTip(statusText, tip);
     }
 }

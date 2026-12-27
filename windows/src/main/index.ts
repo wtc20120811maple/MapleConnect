@@ -1,4 +1,5 @@
 import { app } from 'electron'
+import { applyPortOffset } from '@shared/types'
 import { Controller } from './controller'
 import { monitorPower } from './monitorPower'
 
@@ -20,7 +21,15 @@ app.commandLine.appendSwitch(
   ].join(',')
 )
 
-const gotLock = app.requestSingleInstanceLock()
+// 仅开发/测试：允许本机双实例联调（打包后忽略，避免破坏单实例保护）
+const devMulti = !app.isPackaged && process.env.FENGLI_DEV_MULTI === '1'
+if (devMulti) {
+  const arg = process.argv.find((a) => a.startsWith('--port-offset='))
+  const offset = arg ? Number(arg.split('=')[1]) : 0
+  applyPortOffset(offset)
+}
+
+const gotLock = devMulti ? true : app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
 } else {

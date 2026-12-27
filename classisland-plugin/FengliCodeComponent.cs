@@ -88,25 +88,85 @@ public class FengliCodeComponent : ComponentBase
     private void Render(BridgeSnapshot snapshot)
     {
         codeText.Text = FormatLine(snapshot);
-        ToolTip.SetTip(
-            codeText,
-            snapshot.State == BridgeState.Disabled ? "请先在枫连设置中启用连接码组件" : "点击刷新连接码"
-        );
+        // 状态色：有待使用码时沿用主题前景色；终态用对应颜色提示
+        if (string.IsNullOrEmpty(snapshot.Code))
+        {
+            codeText.Foreground = BridgeVisuals.CodeStateBrush(
+                snapshot.State == BridgeState.Disabled ? BridgeCodeState.Disabled : snapshot.CodeState
+            );
+        }
+        else
+        {
+            codeText.ClearValue(TextBlock.ForegroundProperty);
+        }
+        ToolTip.SetTip(codeText, BuildTip(snapshot));
     }
 
-    /// <summary>格式：连接码 CCC CCC 剩余T分钟有效期</summary>
+    private static string BuildTip(BridgeSnapshot snapshot)
+    {
+        var tip = snapshot.State == BridgeState.Disabled
+            ? "请先在枫连设置中启用连接码组件"
+            : "点击生成新的连接码";
+        if (snapshot.LastPairResult is { } last)
+        {
+            var resultLabel = last.Result switch
+            {
+                "success" => "配对成功",
+                "binding_mismatch" => "绑定不匹配",
+                "used" => "连接码已使用",
+                "expired" => "连接码已过期",
+                "revoked" => "连接码已作废",
+                "bad_code" => "连接码错误",
+                "denied" => "已拒绝",
+                "busy" => "正在被其他设备使用",
+                "locked" => "尝试过多已锁定",
+                "rate_limited" => "绑定失败过多",
+                _ => last.Result
+            };
+            var detail = last.FailReason is { Length: > 0 } reason ? $"（{reason}）" : string.Empty;
+            var who = string.IsNullOrEmpty(last.DeviceNameMasked) ? string.Empty : $" {last.DeviceNameMasked}";
+            var when = last.At is { } at ? $" {at.ToLocalTime():HH:mm}" : string.Empty;
+            tip += $"\n最近：{resultLabel}{detail}{who}{when}";
+        }
+        if (snapshot.PermSummary is { Count: > 0 })
+        {
+            tip += $"\n权限：{BridgeVisuals.PermLabel(snapshot.PermSummary)}";
+        }
+        return tip;
+    }
+
+    /// <summary>
+    /// 格式：待使用时显示「连接码 CCC CCC 剩余T分钟有效期」；
+    /// 终态显示状态文案（不显示倒计时进度条，符合需求一）。
+    /// </summary>
     private static string FormatLine(BridgeSnapshot snapshot)
     {
         if (snapshot.State == BridgeState.Disabled) return "连接码 ------ 未启用";
         if (snapshot.State == BridgeState.Unauthorized) return "连接码 ------ 授权失败";
-        if (string.IsNullOrEmpty(snapshot.Code)) return "连接码 ------ 未运行";
-        var code = snapshot.Code.Replace(" ", string.Empty);
-        var shown = code.Length == 6 ? $"{code[..3]} {code[3..]}" : code;
-        var minutes = 0;
-        if (snapshot.ExpiresAt is { } expiresAt)
+        if (snapshot.State == BridgeState.Offline) return "连接码 ------ 未运行";
+
+        if (!string.IsNullOrEmpty(snapshot.Code))
         {
-            minutes = (int)Math.Ceiling(Math.Max(0, (expiresAt - DateTimeOffset.Now).TotalMinutes));
+            var code = snapshot.Code!.Replace(" ", string.Empty);
+            var shown = code.Length == 6 ? $"{code[..3]} {code[3..]}" : code;
+            var minutes = 0;
+            if (snapshot.ExpiresAt is { } expiresAt)
+            {
+                minutes = (int)Math.Ceiling(Math.Max(0, (expiresAt - DateTimeOffset.Now).TotalMinutes));
+            }
+            return minutes > 0 ? $"连接码 {shown} 剩余{minutes}分钟有效期" : $"连接码 {shown} 剩余不足1分钟";
         }
-        return minutes > 0 ? $"连接码 {shown} 剩余{minutes}分钟有效期" : $"连接码 {shown}";
+
+        var label = BridgeVisuals.CodeStateLabel(snapshot.CodeState);
+        return snapshot.CodeState switch
+        {
+            BridgeCodeState.Used => $"连接码 已使用 · 点击生成新码",
+            BridgeCodeState.Expired => $"连接码 已过期 · 点击生成新码",
+            BridgeCodeState.Revoked => $"连接码 已作废 · 点击生成新码",
+            BridgeCodeState.BindingMismatch => $"连接码 绑定不匹配 · 点击重试",
+            BridgeCodeState.Failed => $"连接码 连接失败 · 点击重试",
+            BridgeCodeState.Pending => "连接码 ------ 正在获取",
+            _ => $"连接码 ------ {label}"
+        };
     }
 }
