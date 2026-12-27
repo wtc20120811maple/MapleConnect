@@ -42,14 +42,19 @@ import tech.fengli.app.session.AppSession
 
 /** 顶层模式闸门：未选择模式 → 模式选择；Class 未登录 → 扫码登录；否则进入原有应用 */
 @Composable
-fun RootGate(session: AppSession, onScanQr: () -> Unit) {
+fun RootGate(
+    session: AppSession,
+    onScanQr: () -> Unit,
+    onExportDiag: () -> Unit = {},
+    onShareDiag: () -> Unit = {}
+) {
     val mode by session.classMode.collectAsState()
     val user by session.classUser.collectAsState()
     val showChangelog by session.showChangelog.collectAsState()
     when {
         mode.isEmpty() -> ModeSelectScreen(session)
         mode == "class" && user == null -> ClassLoginScreen(session, onScanQr)
-        else -> AppRoot(session, onScanQr)
+        else -> AppRoot(session, onScanQr, onExportDiag, onShareDiag)
     }
     if (showChangelog) UpdateLogDialog(onClose = { session.dismissChangelog() })
 }

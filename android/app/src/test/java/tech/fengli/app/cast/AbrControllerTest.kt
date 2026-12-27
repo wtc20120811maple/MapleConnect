@@ -118,4 +118,79 @@ class AbrControllerTest {
         assertEquals(0, abr.scaleIndex)
         assertEquals(8000, abr.targetKbps)
     }
+
+    @Test
+    fun restoreToPeakOnAndroid14OnlyRaisesBitrate() {
+        // 协议 §5.4 / T-Q05：不允许重建 VirtualDisplay 时，只升码率，scaleIndex 保持 0
+        val abr = AbrController(peakKbps = 8000, manual = false, allowResolutionChanges = false)
+        var now = 0L
+        repeat(20) {
+            now += 500
+            bad(abr, now)
+        }
+        assertTrue(abr.targetKbps < 8000)
+
+        val action = abr.restoreToPeak(now + 1000)
+        assertNotNull("应产生恢复动作", action)
+        assertTrue("必须恢复码率", action!!.bitrateChanged)
+        assertFalse("不得切换分辨率", action.resolutionChanged)
+        assertEquals(0, action.scaleIndex)
+        assertEquals(8000, abr.targetKbps)
+        assertEquals(0, abr.scaleIndex)
+        assertEquals(1.0, abr.resolutionScale, 0.0)
+    }
+
+    @Test
+    fun restoreToPeakOnLegacyRestoresResolutionToo() {
+        // T-Q06：允许重建会话时，分辨率与码率都回到峰值
+        val abr = AbrController(peakKbps = 8000, manual = false, allowResolutionChanges = true)
+        var now = 0L
+        repeat(20) {
+            now += 500
+            bad(abr, now)
+        }
+        assertTrue(abr.scaleIndex > 0)
+
+        val action = abr.restoreToPeak(now + 1000)
+        assertNotNull(action)
+        assertTrue(action!!.resolutionChanged)
+        assertEquals(0, action.scaleIndex)
+        assertEquals(8000, abr.targetKbps)
+        assertEquals(0, abr.scaleIndex)
+    }
+
+    @Test
+    fun restoreToPeakSilencesAbrForThreeSeconds() {
+        val abr = AbrController(peakKbps = 8000, manual = false, allowResolutionChanges = false)
+        var now = 0L
+        repeat(20) {
+            now += 500
+            bad(abr, now)
+        }
+        abr.restoreToPeak(now + 1000)
+        val targetAfterRestore = abr.targetKbps
+        // 静默窗口内即使连续坏报告也不降档
+        assertNull(bad(abr, now + 1500))
+        assertNull(bad(abr, now + 2000))
+        assertEquals(targetAfterRestore, abr.targetKbps)
+        // 3s 之后允许再次降档（连续两份坏报告才会动作）
+        assertNull(bad(abr, now + 5000))
+        assertNotNull(bad(abr, now + 5500))
+        assertTrue(abr.targetKbps < targetAfterRestore)
+    }
+
+    @Test
+    fun manualModeRestoreDoesNothing() {
+        val abr = AbrController(peakKbps = 6000, manual = true)
+        assertNull(abr.restoreToPeak(1000))
+        assertEquals(6000, abr.targetKbps)
+        assertEquals(0, abr.scaleIndex)
+    }
+
+    @Test
+    fun restoreAtPeakReturnsNull() {
+        val abr = AbrController(peakKbps = 8000, manual = false)
+        assertNull(abr.restoreToPeak(1000))
+        assertEquals(8000, abr.targetKbps)
+    }
 }

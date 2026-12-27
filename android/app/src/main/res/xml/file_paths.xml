@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 只暴露诊断包目录，分享 ZIP 时使用；不暴露其他应用私有文件 -->
+    <files-path
+        name="diag"
+        path="diag/" />
+</paths>

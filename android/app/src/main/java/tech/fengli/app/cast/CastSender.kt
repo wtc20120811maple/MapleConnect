@@ -53,6 +53,8 @@ class CastSender(
         fun onFailed(message: String)
         fun onStats(stats: SenderStats)
         fun onQuality(message: String)
+        /** 手动恢复画质的结果（协议 §5.4）；无变化时 changed=false */
+        fun onAbrRestoreResult(changed: Boolean, message: String) {}
     }
 
     data class SenderStats(
@@ -65,11 +67,16 @@ class CastSender(
         val jitterMs: Int,
         val bufferDelayMs: Int,
         val targetKbps: Int,
+        val peakKbps: Int = 0,
         val scalePercent: Int,
         val encoderName: String,
         val hardware: Boolean,
         val nacksReceived: Int,
-        val resends: Int
+        val resends: Int,
+        /** 编码耗时（毫秒）；无采样时为 -1，UI 按「不可用」处理 */
+        val encodeMs: Double = -1.0,
+        val fragSent: Long = -1L,
+        val framesSent: Long = -1L
     )
 
     private val appContext = context.applicationContext
@@ -346,6 +353,59 @@ class CastSender(
         if (applied) notifyQuality(action.message)
     }
 
+    /**
+     * 手动恢复画质（协议 §5.4）：由 UI 或电脑端 `cast.abr_restore` 触发。
+     *
+     * Android 14+（canRebuildSession=false）只把码率提到峰值，绝不重建 VirtualDisplay；
+     * Android 13 及以下会按既有流程重建会话以恢复分辨率。
+     */
+    fun restoreToPeak() {
+        runOnControl {
+            if (stopped) return@runOnControl
+            val current = abr ?: return@runOnControl
+            val previousKbps = current.targetKbps
+            val action = current.restoreToPeak(System.currentTimeMillis())
+            if (action == null) {
+                try {
+                    listener.onAbrRestoreResult(false, "当前已是峰值画质")
+                } catch (_: Throwable) {
+                }
+                return@runOnControl
+            }
+            var applied = true
+            if (action.bitrateChanged) {
+                val ok = activeSession?.updateBitrate(action.targetKbps) ?: false
+                if (!ok) {
+                    current.revertBitrate(previousKbps)
+                    applied = false
+                    Diag.log("手动恢复码率失败，保持当前码率 " + previousKbps + "kbps（不重建采集会话）")
+                }
+            }
+            if (applied && action.resolutionChanged) {
+                if (canRebuildSession) {
+                    val plan = planForScale(action.resolutionScale, action.targetKbps)
+                    if (plan != null) {
+                        restartSession(plan, "手动恢复画质")
+                    } else {
+                        applied = false
+                    }
+                } else {
+                    // 理论上不会发生：allowResolutionChanges=false 时 AbrController 固定 scaleIndex=0
+                    Diag.log("手动恢复忽略分辨率切换：当前系统不允许重建 VirtualDisplay")
+                }
+            }
+            Diag.log(
+                "手动恢复画质 applied=" + applied + " " + action.message +
+                    " 目标码率=" + action.targetKbps + "kbps 缩放=" +
+                    ((action.resolutionScale * 100).toInt()) + "%"
+            )
+            try {
+                listener.onAbrRestoreResult(applied, action.message)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun tickStats() {
         val now = System.currentTimeMillis()
         val tx = transport ?: return
@@ -397,11 +457,15 @@ class CastSender(
                     jitterMs = jitterMs,
                     bufferDelayMs = bufferMs,
                     targetKbps = targetKbps,
+                    peakKbps = settings?.peakKbps ?: plan.bitrateKbps,
                     scalePercent = ((settings?.resolutionScale ?: 1.0) * 100).toInt(),
                     encoderName = spec.name,
                     hardware = spec.hardware,
                     nacksReceived = snapshot.nacksReceived,
-                    resends = snapshot.resends
+                    resends = snapshot.resends,
+                    encodeMs = encodeMs,
+                    fragSent = snapshot.fragSent,
+                    framesSent = snapshot.framesSent
                 )
             )
         } catch (_: Throwable) {

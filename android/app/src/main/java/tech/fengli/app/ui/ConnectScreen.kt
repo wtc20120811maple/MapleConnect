@@ -62,10 +62,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import tech.fengli.app.net.Capabilities
+import tech.fengli.app.net.CodeState
+import tech.fengli.app.net.ConnectionAttempt
 import tech.fengli.app.net.DiscoveredPc
 import tech.fengli.app.session.AppSession
 import tech.fengli.app.session.ConnPhase
 import tech.fengli.app.session.ConnectionUi
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun ConnectScreen(session: AppSession, onScanQr: () -> Unit) {
@@ -127,6 +133,11 @@ fun ConnectScreen(session: AppSession, onScanQr: () -> Unit) {
             onRefresh = { session.restartDiscovery() },
             onConnect = { pc -> session.connect(pc.host, pc.port) }
         )
+
+        val attempts by session.attempts.collectAsState()
+        if (attempts.isNotEmpty()) {
+            AccessRecordsSection(attempts)
+        }
     }
 
     if (showPairCode) {
@@ -328,10 +339,40 @@ private fun ConnectedCard(session: AppSession, connection: ConnectionUi) {
                 )
             }
             Spacer(Modifier.height(16.dp))
+            if (connection.permLimited) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            connection.permWarn
+                                ?: "本次连接仅允许${Capabilities.describe(connection.permissions)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        val missing = Capabilities.missing(connection.permissions)
+                        if (missing.isNotEmpty()) {
+                            Text(
+                                "未授权：" + missing.joinToString("、") { it.label } +
+                                    "。如需使用请在电脑端调整授权后重连。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val rtt = connection.rttMs
                 InfoChip("延迟", if (rtt != null) "${rtt}ms" else "测量中")
                 InfoChip("加密", "AES-256-GCM")
+                connection.connectMs?.let { InfoChip("握手", "${it}ms") }
             }
             Spacer(Modifier.height(16.dp))
             OutlinedButton(
@@ -646,4 +687,93 @@ private fun PairCodeDialog(
             TextButton(onClick = onDismiss, enabled = !submitted) { Text("取消") }
         }
     )
+}
+
+/** 连接记录（协议 §7.3）：最近 20 条，六态徽标 + 失败原因中文解释 */
+@Composable
+private fun AccessRecordsSection(attempts: List<ConnectionAttempt>) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "连接记录",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                "最近 ${minOf(attempts.size, 20)} 条",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        attempts.take(20).forEach { attempt -> AccessRecordRow(attempt) }
+    }
+}
+
+@Composable
+private fun AccessRecordRow(attempt: ConnectionAttempt) {
+    val state = attempt.state
+    val color = when (state) {
+        CodeState.USED -> MaterialTheme.colorScheme.primary
+        CodeState.BINDING_MISMATCH -> MaterialTheme.colorScheme.tertiary
+        CodeState.EXPIRED -> MaterialTheme.colorScheme.tertiary
+        CodeState.REVOKED, CodeState.FAILED -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = color.copy(alpha = 0.12f)
+                ) {
+                    Text(
+                        attempt.stateLabel(),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = color
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    attempt.pcName ?: attempt.host ?: "电脑",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1
+                )
+                Text(
+                    formatAttemptTime(attempt.startedAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                attempt.reasonText(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            val connectMs = attempt.connectMs
+            if (connectMs != null && connectMs > 0) {
+                Text(
+                    "握手耗时 ${connectMs}ms",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+private fun formatAttemptTime(timestamp: Long): String {
+    if (timestamp <= 0) return ""
+    return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(timestamp))
 }

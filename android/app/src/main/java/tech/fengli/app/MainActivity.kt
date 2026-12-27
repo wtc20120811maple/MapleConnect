@@ -2,6 +2,7 @@ package tech.fengli.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -66,6 +67,30 @@ class MainActivity : ComponentActivity() {
         getSystemService(MediaProjectionManager::class.java)
     }
 
+    /** 诊断包导出：SAF 让用户选择保存位置（协议 §6.4） */
+    private val exportDiagLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+            if (uri != null) session.exportDiagnostics(uri)
+        }
+
+    private fun shareDiagnostics() {
+        session.shareDiagnostics(
+            onReady = { uri ->
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runCatching {
+                    startActivity(Intent.createChooser(send, "分享枫连诊断包"))
+                }.onFailure {
+                    session.showNotice("没有可分享的应用。")
+                }
+            },
+            onError = { message -> session.showNotice("生成诊断包失败：$message") }
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         session = (application as FengliApp).session
@@ -92,7 +117,13 @@ class MainActivity : ComponentActivity() {
                                 .setPrompt("扫描电脑「枫连」显示的配对二维码")
                                 .setBeepEnabled(false)
                                 .setOrientationLocked(false)
-                        )                    }
+                        )
+                    },
+                    onExportDiag = {
+                        session.refreshLogSize()
+                        runCatching { exportDiagLauncher.launch(session.suggestDiagFileName()) }
+                    },
+                    onShareDiag = { shareDiagnostics() }
                 )
             }
         }
