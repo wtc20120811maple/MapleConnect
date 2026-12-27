@@ -10,6 +10,7 @@ import type { ControlServer, Peer } from './controlServer'
 import type { DialogService } from './dialogs'
 import type { SessionGuard } from './sessionGuard'
 import type { Store } from './store'
+import type { LogSink } from './logSink'
 import { createCaptureWindow, createProjectionWindow } from './windows'
 import { inputInjector } from './inputInjector'
 import { monitorPower } from './monitorPower'
@@ -22,21 +23,44 @@ import {
 
 export { filterPhysicalDisplays, isVirtualDisplayLabel, selectPhysicalScreenSource, type DisplayLike }
 
+/** 每 1s 上报一次的质量原始数据（供 Controller 组装 QualitySample） */
+export interface CastStatsEvent {
+  castId: string
+  deviceId: string
+  dir: 'phone_to_pc' | 'pc_to_phone'
+  width: number
+  height: number
+  fps: number
+  kbps: number
+  rttMs: number
+  jitterMs?: number
+  decodeMs?: number
+  renderMs?: number
+  lossPermille?: number
+  nackSent?: number
+  framesDropped?: number
+  fragRecv?: number
+}
+
 export class CastManager extends EventEmitter {
   active: CastInfo | null = null
   private blackoutZeroTicks = 0
 
   /** 将投屏信令 SDP 记录到 userData/cast-sdp.log，便于排查互通问题 */
   private logSdp(direction: string, kind: string, sdp: string): void {
+    const head = `\n===== ${new Date().toISOString()} ${direction} ${kind} len=${sdp.length} bundle=${sdp.includes('a=group:BUNDLE')} =====\n`
     try {
-      const file = path.join(app.getPath('userData'), 'cast-sdp.log')
-      const head = `\n===== ${new Date().toISOString()} ${direction} ${kind} len=${sdp.length} bundle=${sdp.includes('a=group:BUNDLE')} =====\n`
-      fs.appendFileSync(file, head + sdp + '\n')
+      if (this.logs) {
+        this.logs.write('cast-sdp', head + sdp)
+      } else {
+        const file = path.join(app.getPath('userData'), 'cast-sdp.log')
+        fs.appendFileSync(file, head + sdp + '\n')
+      }
     } catch {
       /* ignore */
     }
   }
-  /** 输出一条性能日志：控制台 + userData/cast-stats.log，便于离线排查延迟/码率问题 */
+  /** 输出一条性能日志：控制台 + logs/cast-stats.log，便于离线排查延迟/码率问题 */
   logPerf(tag: string, fields: Record<string, unknown>): void {
     const parts: string[] = []
     for (const [k, v] of Object.entries(fields)) {
@@ -52,8 +76,13 @@ export class CastManager extends EventEmitter {
     const body = parts.join(' ')
     console.log(`[fengli][perf] ${tag} ${body}`)
     try {
-      const file = path.join(app.getPath('userData'), 'cast-stats.log')
-      fs.appendFileSync(file, `${new Date().toISOString()} ${tag} ${body}\n`)
+      const line = `${new Date().toISOString()} ${tag} ${body}`
+      if (this.logs) {
+        this.logs.write('cast-stats', line)
+      } else {
+        const file = path.join(app.getPath('userData'), 'cast-stats.log')
+        fs.appendFileSync(file, `${line}\n`)
+      }
     } catch {
       /* ignore */
     }
@@ -76,7 +105,8 @@ export class CastManager extends EventEmitter {
     private control: ControlServer,
     private dialogs: DialogService,
     private store: Store,
-    private guard: SessionGuard
+    private guard: SessionGuard,
+    private logs?: LogSink
   ) {
     super()
   }
@@ -706,6 +736,7 @@ export class CastManager extends EventEmitter {
     rttMs: number
     jitterMs?: number
     decodeMs?: number
+    renderMs?: number
   }): void {
     if (!this.active || p.castId !== this.active.castId) return
     const recv = this.active.dir === 'phone_to_pc' && this.receiver ? this.receiver.getStats() : null
@@ -720,7 +751,10 @@ export class CastManager extends EventEmitter {
         nackSent: recv.nackSent,
         framesCompleted: recv.framesCompleted,
         framesDropped: recv.framesDropped,
-        keyframeRequests: recv.keyframeRequests
+        keyframeRequests: recv.keyframeRequests,
+        fragRecv: recv.fragsReceived,
+        ...(p.decodeMs !== undefined ? { decodeMs: p.decodeMs } : {}),
+        ...(p.renderMs !== undefined ? { renderMs: p.renderMs } : {})
       }
       const win = this.projectionWin
       if (win && !win.isDestroyed()) {
@@ -739,11 +773,13 @@ export class CastManager extends EventEmitter {
       kbps,
       rttMs: p.rttMs > 0 ? p.rttMs : undefined,
       decodeMs: p.decodeMs,
+      renderMs: p.renderMs,
       jitterMs: recv ? recv.jitterMs : p.jitterMs,
       bufferMs: recv?.delayMs,
       lossPermille: recv?.lossPermille,
       nack: recv?.nackSent,
       recvFrames: recv?.framesCompleted,
+      frags: recv?.fragsReceived,
       drops: recv?.framesDropped
     })
     if (this.active.dir === 'pc_to_phone' && this.active.blackout) {
@@ -755,6 +791,24 @@ export class CastManager extends EventEmitter {
       }
     }
     this.active.stats = { width: p.width, height: p.height, fps: p.fps, kbps, rttMs: p.rttMs }
+    // 质量面板数据源：把这一拍的原始指标交给 Controller 组装 QualitySample
+    this.emit('stats', {
+      castId: this.active.castId,
+      deviceId: this.active.deviceId,
+      dir: this.active.dir,
+      width: p.width,
+      height: p.height,
+      fps: p.fps,
+      kbps,
+      rttMs: p.rttMs,
+      jitterMs: recv ? recv.jitterMs : p.jitterMs,
+      decodeMs: p.decodeMs,
+      renderMs: p.renderMs,
+      lossPermille: recv?.lossPermille,
+      nackSent: recv?.nackSent,
+      framesDropped: recv?.framesDropped,
+      fragRecv: recv?.fragsReceived
+    } satisfies CastStatsEvent)
     const now = Date.now()
     if (now - this.lastStatsSent >= 2000) {
       this.lastStatsSent = now
@@ -777,6 +831,20 @@ export class CastManager extends EventEmitter {
       })
       this.broadcast()
     }
+  }
+
+  /**
+   * 手动恢复画质：向手机端发送 cast.abr_restore，由手机按既有 ABR 逻辑回到峰值。
+   * 本机不改变 ABR 算法参数，也不重建采集/编码会话。
+   */
+  requestAbrRestore(): boolean {
+    if (!this.active) return false
+    const ok = this.control.sendToDevice(this.active.deviceId, {
+      t: 'cast.abr_restore',
+      castId: this.active.castId
+    })
+    if (ok) this.emit('log', 'info', '已请求手机端恢复画质（分辨率/码率回到峰值）')
+    return ok
   }
 
   private cleanupWindows(): void {

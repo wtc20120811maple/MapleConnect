@@ -16,15 +16,41 @@ public enum BridgeState
     Connected
 }
 
+/// <summary>连接码六态（与 Windows / Android 共享同一枚举语义）</summary>
+public static class BridgeCodeState
+{
+    public const string Pending = "pending";
+    public const string Used = "used";
+    public const string Expired = "expired";
+    public const string Revoked = "revoked";
+    public const string BindingMismatch = "binding_mismatch";
+    public const string Failed = "failed";
+    public const string Disabled = "disabled";
+    public const string None = "none";
+}
+
+public sealed record BridgePairResult(
+    string Result,
+    DateTimeOffset? At,
+    string? DeviceNameMasked,
+    string? FailReason
+);
+
 public sealed record BridgeSnapshot(
     BridgeState State,
     string? Code,
     DateTimeOffset? ExpiresAt,
-    int ConnectedDevices
+    int ConnectedDevices,
+    string CodeState = BridgeCodeState.None,
+    BridgePairResult? LastPairResult = null,
+    IReadOnlyList<string>? PermSummary = null
 )
 {
-    public static readonly BridgeSnapshot Offline = new(BridgeState.Offline, null, null, 0);
-    public static readonly BridgeSnapshot Unauthorized = new(BridgeState.Unauthorized, null, null, 0);
+    public static readonly BridgeSnapshot Offline =
+        new(BridgeState.Offline, null, null, 0, BridgeCodeState.None);
+
+    public static readonly BridgeSnapshot Unauthorized =
+        new(BridgeState.Unauthorized, null, null, 0, BridgeCodeState.None);
 }
 
 /// <summary>
@@ -272,12 +298,57 @@ public sealed class LocalBridgeClient : IHostedService, IDisposable
         {
             expires = parsed;
         }
+
+        // v2 字段：缺失时按"有码=pending、无码=none"安全回退（旧客户端兼容）
+        var codeState = code != null ? BridgeCodeState.Pending : BridgeCodeState.None;
+        if (root.TryGetProperty("codeState", out var cs) && cs.ValueKind == JsonValueKind.String)
+        {
+            var value = cs.GetString();
+            if (!string.IsNullOrEmpty(value)) codeState = value!;
+        }
+
+        BridgePairResult? lastPair = null;
+        if (root.TryGetProperty("lastPairResult", out var lpr) && lpr.ValueKind == JsonValueKind.Object)
+        {
+            var result = lpr.TryGetProperty("result", out var rr) ? rr.GetString() ?? string.Empty : string.Empty;
+            DateTimeOffset? at = null;
+            if (lpr.TryGetProperty("at", out var atEl) && atEl.ValueKind == JsonValueKind.String &&
+                DateTimeOffset.TryParse(atEl.GetString(), out var atParsed))
+            {
+                at = atParsed;
+            }
+            var masked = lpr.TryGetProperty("deviceNameMasked", out var dn) ? dn.GetString() : null;
+            var failReason = lpr.TryGetProperty("failReason", out var fr) ? fr.GetString() : null;
+            if (result.Length > 0) lastPair = new BridgePairResult(result, at, masked, failReason);
+        }
+
+        var perms = new List<string>();
+        if (root.TryGetProperty("permSummary", out var ps) && ps.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in ps.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    var value = item.GetString();
+                    if (!string.IsNullOrEmpty(value)) perms.Add(value!);
+                }
+            }
+        }
+
         var state = !enabled
             ? BridgeState.Disabled
             : connected > 0
                 ? BridgeState.Connected
                 : BridgeState.Waiting;
-        return new BridgeSnapshot(state, enabled ? code : null, expires, connected);
+        return new BridgeSnapshot(
+            state,
+            enabled ? code : null,
+            expires,
+            connected,
+            enabled ? codeState : BridgeCodeState.Disabled,
+            lastPair,
+            perms
+        );
     }
 
     private static HttpRequestMessage Authorized(HttpMethod method, BridgeConfig cfg, string path)

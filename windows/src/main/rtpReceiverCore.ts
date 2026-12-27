@@ -38,6 +38,8 @@ export interface ReceiverStats {
   recvKbps: number
   framesCompleted: number
   framesDropped: number
+  /** 累计接收到的 RTP 分片数（质量面板 UDP 分片指标） */
+  fragsReceived: number
   keyframeRequests: number
   highestSeq: number
   lastReportAtMs: number
@@ -114,6 +116,7 @@ export class RtpReceiverCore {
   private nackInInterval = 0
   private totalNackSent = 0
   private totalFramesCompleted = 0
+  private totalFragsReceived = 0
   private totalFramesDropped = 0
   private totalKeyframeRequests = 0
   private lastLossPermille = 0
@@ -206,6 +209,7 @@ export class RtpReceiverCore {
       recvKbps: this.lastRecvKbps,
       framesCompleted: this.totalFramesCompleted,
       framesDropped: this.totalFramesDropped,
+      fragsReceived: this.totalFragsReceived,
       keyframeRequests: this.totalKeyframeRequests,
       highestSeq: this.highestExtSeq ?? 0,
       lastReportAtMs: this.lastReportAtMs
@@ -273,6 +277,7 @@ export class RtpReceiverCore {
     if (asm.fragCount !== pkt.fragCount || asm.fragments[pkt.fragIndex] !== undefined) return
     asm.fragments[pkt.fragIndex] = Buffer.from(pkt.payload)
     asm.received += 1
+    this.totalFragsReceived += 1
     if (pkt.keyframe) asm.keyframe = true
     if (asm.received === asm.fragCount) this.completeAssembly(asm, atMs)
   }

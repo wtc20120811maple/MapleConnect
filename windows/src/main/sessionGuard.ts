@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events'
+import { IMPLEMENTED_CAPABILITIES, type Capability } from '@shared/accessTypes'
 import type { ControlServer, Peer } from './controlServer'
+import { hasCapability, requiredCapability } from './permissions'
 
 /**
  * 会话指令统一鉴权中间层（M2 安全修复）
@@ -15,9 +17,12 @@ import type { ControlServer, Peer } from './controlServer'
  *     取出「这条连接对应的 peer.deviceId」与「任务绑定的 deviceId」比对，
  *     不一致直接丢弃指令 + 记录安全告警 + 可选断开连接；
  *  3. 白名单区分：广播通知类指令单独放行，控制 / 输入 / 文件 / RTC 控制指令必须强绑定；
- *  4. 默认拒绝（fail-closed）：未绑定任务、未知指令、来源不明一律丢弃。
+ *  4. 默认拒绝（fail-closed）：未绑定任务、未知指令、来源不明一律丢弃；
+ *  5. 【v0.3】能力维度：在归属校验之后，按连接码/授权下发的 perm 再校验指令所需能力
+ *     （status.view / screen.cast / remote.input / file.transfer），权限不足只拒绝、不踢连接；
+ *     本地特权 IPC 通过 authorizeLocal() 校验来源窗口、集控模式与 DevTools 二次确认。
  *
- * 注意：本模块只做归属鉴权，不触碰 rtp、编码、渲染、加密原语等既有逻辑。
+ * 注意：本模块只做归属与能力鉴权，不触碰 rtp、编码、渲染、加密原语等既有逻辑。
  */
 
 export type SessionTaskKind = 'cast' | 'transfer'
@@ -37,6 +42,8 @@ export interface SecurityAlert {
   /** 任务真实绑定的 deviceId；任务不存在时为空串 */
   expectedDeviceId: string
   reason: string
+  /** 被拒绝指令所需的能力（仅 perm_denied 时有值） */
+  capability?: Capability
   /** 该设备累计违规次数（仅计入可判定为攻击的行为） */
   strikes: number
   /** 本次是否已断开该连接 */
@@ -99,6 +106,51 @@ const BROADCAST_COMMANDS: ReadonlySet<string> = new Set([
   'session.kick',
   'ping',
   'pong'
+])
+
+/** 发送端遥测：不绑定任务，但需要投屏能力（旧客户端不会发送） */
+const TELEMETRY_COMMANDS: ReadonlySet<string> = new Set(['sender.stats'])
+
+/** 本地特权 IPC 动作 */
+export type LocalAction =
+  | 'code.create'
+  | 'code.revoke'
+  | 'code.list'
+  | 'record.list'
+  | 'grant.update'
+  | 'grant.revoke'
+  | 'diag.export'
+  | 'diag.upload'
+  | 'log.clear'
+  | 'quality.read'
+  | 'quality.restore'
+
+export interface LocalContext {
+  webContentsId: number
+  frameUrl: string
+  isMainWindow: boolean
+  isTopFrame: boolean
+  devToolsOpened: boolean
+  /** 集控模式（ClassIsland / 集控服务已绑定） */
+  managed: boolean
+}
+
+/** 集控模式允许的只读/导出动作，其余需本地操作员 */
+const MANAGED_LOCAL_ACTIONS: ReadonlySet<LocalAction> = new Set([
+  'code.list',
+  'record.list',
+  'diag.export',
+  'quality.read'
+])
+
+/** DevTools 打开时需要二次确认的敏感动作 */
+const SENSITIVE_LOCAL_ACTIONS: ReadonlySet<LocalAction> = new Set([
+  'code.revoke',
+  'grant.update',
+  'grant.revoke',
+  'diag.export',
+  'diag.upload',
+  'log.clear'
 ])
 
 interface Binding {
@@ -167,8 +219,33 @@ export class SessionGuard extends EventEmitter {
     return String((kind === 'transfer' ? msg.taskId : msg.castId) ?? '')
   }
 
+  /** 该连接当前生效的能力；旧客户端（peer.perm 未设置）视为完整权限，与 v0.2.1 行为一致 */
+  private capabilityOf(peer: Peer): Capability[] {
+    return peer.perm ? [...peer.perm] : [...IMPLEMENTED_CAPABILITIES]
+  }
+
+  private allowsCapability(peer: Peer, command: string): boolean {
+    const cap = requiredCapability(command)
+    if (!cap) return true
+    return hasCapability(this.capabilityOf(peer), cap)
+  }
+
+  /** 能力不足：只记录、不计数、不踢连接（旧客户端可能因 UI 未同步而重试） */
+  private denyByCapability(
+    peer: Peer,
+    command: string,
+    kind: SessionTaskKind | null,
+    taskId: string,
+    owner: string
+  ): AuthVerdict {
+    const cap = requiredCapability(command)
+    this.alarm(peer, command, kind, taskId, owner, 'perm_denied', false, cap ?? undefined)
+    return { ok: false, reason: 'perm_denied' }
+  }
+
   /**
    * 【安全校验点 2】指令分发中间层统一鉴权入口。
+   * 顺序：身份 → 任务归属 → 能力（不可颠倒，避免把越权探测误判为权限不足）。
    * 返回 ok=false 时，调用方必须直接丢弃该指令，不得进入业务处理。
    */
   authorize(peer: Peer, msg: Record<string, unknown>): AuthVerdict {
@@ -181,8 +258,17 @@ export class SessionGuard extends EventEmitter {
       return { ok: false, reason: 'unauthenticated' }
     }
 
-    // 广播通知类：业务允许多设备接收，单独放行
-    if (BROADCAST_COMMANDS.has(command)) return { ok: true }
+    // 广播通知类：业务允许多设备接收，但仍需基线能力
+    if (BROADCAST_COMMANDS.has(command)) {
+      if (!this.allowsCapability(peer, command)) return this.denyByCapability(peer, command, null, '', '')
+      return { ok: true }
+    }
+
+    // 发送端遥测：不绑定任务，但必须持有投屏能力
+    if (TELEMETRY_COMMANDS.has(command)) {
+      if (!this.allowsCapability(peer, command)) return this.denyByCapability(peer, command, 'cast', '', '')
+      return { ok: true }
+    }
 
     const kind = this.taskKindOf(command)
     const taskId = this.taskIdOf(kind, msg)
@@ -198,6 +284,7 @@ export class SessionGuard extends EventEmitter {
         this.alarm(peer, command, kind, taskId, owner, 'task_id_taken', true)
         return { ok: false, reason: 'task_id_taken' }
       }
+      if (!this.allowsCapability(peer, command)) return this.denyByCapability(peer, command, kind, taskId, owner ?? '')
       return { ok: true }
     }
 
@@ -217,12 +304,35 @@ export class SessionGuard extends EventEmitter {
         this.alarm(peer, command, kind, taskId, owner, 'owner_mismatch', true)
         return { ok: false, reason: 'owner_mismatch' }
       }
+      // 能力判定：screen.stop 作为收尾例外，避免"权限被撤后无法停止投屏"死锁
+      if (command !== 'screen.stop' && !this.allowsCapability(peer, command)) {
+        return this.denyByCapability(peer, command, kind, taskId, owner)
+      }
       return { ok: true }
     }
 
     // 未知指令默认拒绝；不计入违规次数，避免协议版本差异导致误踢
     this.alarm(peer, command, null, '', '', 'unknown_command', false)
     return { ok: false, reason: 'unknown_command' }
+  }
+
+  /**
+   * 【安全校验点 4】本地特权操作鉴权（IPC）。
+   * 只允许主窗口顶层 frame 调用；DevTools 打开时敏感操作需二次确认；
+   * 集控模式下按服务器下发的能力收敛。
+   */
+  authorizeLocal(action: LocalAction, ctx: LocalContext): AuthVerdict {
+    if (!ctx.isMainWindow || !ctx.isTopFrame) return { ok: false, reason: 'not_privileged_frame' }
+    if (!/^(file:\/\/|http:\/\/localhost[:/]|http:\/\/127\.0\.0\.1[:/])/.test(ctx.frameUrl)) {
+      return { ok: false, reason: 'bad_origin' }
+    }
+    if (ctx.managed && !MANAGED_LOCAL_ACTIONS.has(action)) {
+      return { ok: false, reason: 'operator_capability' }
+    }
+    if (ctx.devToolsOpened && SENSITIVE_LOCAL_ACTIONS.has(action)) {
+      return { ok: false, reason: 'confirm_required' }
+    }
+    return { ok: true }
   }
 
   /**
@@ -236,7 +346,8 @@ export class SessionGuard extends EventEmitter {
     taskId: string,
     expectedDeviceId: string,
     reason: string,
-    countable: boolean
+    countable: boolean,
+    capability?: Capability
   ): void {
     const from = peer.deviceId ?? ''
     let strikes = 0
@@ -254,6 +365,7 @@ export class SessionGuard extends EventEmitter {
       taskId,
       expectedDeviceId,
       reason,
+      capability,
       strikes,
       kicked: shouldKick
     }

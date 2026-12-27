@@ -1,26 +1,30 @@
 # 枫连 v0.2 打包与发布注意事项
 
 > 适用范围：Windows 客户端（Electron 33）、Android 客户端（Kotlin 2.0 / compileSdk 35）与 ClassIsland 插件（C#）。  
-> 2026-12-17：v0.2.1 修复版的 Windows 安装包与 Android debug APK 已重新生成并放入 release/（旧版 v0.2.0 归档到 release/archive-0.2.0/）；Windows 安装包未签名，Android 为 debug 签名。发布前请确认签名策略并完成真机验收（当前构建环境未连接 Android 真机/模拟器）。
+> 2026-12-27：Windows v0.3.0（三项功能）与 ClassIsland 插件 0.1.2.0 已就绪；Windows 安装包仍需在 Windows/Wine 环境生成并完成真机验收。
+> 2026-12-17：v0.2.1 修复版的 Windows 安装包与 Android debug APK 已重新生成并放入 release/（旧版 v0.2.0 归档到 release/archive-0.2.0/）；Windows 安装包未签名，Android 为 debug 签名。
 
 ## 1. 版本一致性与发布前检查
 
-v0.2.1 发布前，下列位置必须一致：
+v0.3.0 发布前，下列位置必须一致：
 
 | 位置 | 当前值 |
 | ---- | ---- |
-| windows/package.json version | 0.2.1 |
-| windows/package-lock.json 顶层 version 与 packages[""] version | 0.2.1 |
-| android/app/build.gradle.kts versionName / versionCode | 0.2.1 / 5 |
-| AppSession.VERSION（Android 控制通道版本与更新日志判断） | 0.2.1 |
-| Android 更新日志（ClassModeScreens.kt）与 Windows 更新日志（App.tsx） | 与本次稳定性/批注修复一致 |
-| README 标题与限制说明 | v0.2.1 |
+| windows/package.json version | 0.3.0 |
+| windows/package-lock.json 顶层 version 与 packages[""] version | 0.3.0 |
+| classisland-plugin/FengliClassIsland.csproj Version 与 manifest.yml version | 0.1.2.0 |
+| android/app/build.gradle.kts versionName / versionCode | 0.2.1 / 5（Android 端本次未改） |
+| AppSession.VERSION（Android 控制通道版本与更新日志判断） | 0.2.1（仅 Windows 端发版时保持不变） |
+| Android 更新日志（ClassModeScreens.kt）与 Windows 更新日志（App.tsx） | Windows 侧新增 v0.3.0 三项功能说明 |
+| README 标题与限制说明 | v0.3.0 |
 
 同时确认：
 
 - 投屏媒体协议版本为 transport.version=1（协议布局改变必须递增）。
+- 控制协议 `proto=1`；v0.3 新字段全部可选，旧 Android 客户端可继续连接。
 - 两端必须同版本发布；新手机 + 旧 Windows 或旧手机 + 新 Windows 都不能完成手机 → 电脑投屏。
 - 更新日志在首次打开新版本时弹出一次，之后记录 lastSeenVersion；不要手工写死旧版本号。
+- v0.3 新增 `access-control.json` 与 `logs/`、`quality-history.json`：升级时旧数据目录保留，`access-control.json` 损坏会自动重命名并重建；卸载默认不删除用户数据。
 
 ## 2. Windows 打包
 

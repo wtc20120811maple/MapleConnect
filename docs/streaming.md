@@ -133,7 +133,7 @@ RtpReceiverCore（无 Electron/网络依赖，纯逻辑）负责：
 - 帧级缺口：若下一期望帧尚未重组但更高帧已到，先立刻发 KEYFRAME_REQ 缩短恢复延迟；等待 32ms 宽限仍不齐则进入关键帧恢复。下一帧的残缺组装超过 max(60, min(200, buffer+45))ms 也进入恢复。
 - 进入恢复后清空残缺帧与已排队帧，等待新的关键帧；只接受关键帧作为新的起点。
 - 由任意分片反推分片 0 序列号，使分片 0 丢失也可发 NACK。
-- 维护首个到达去重序列集合，统计周期内 received/lost/NACK 数、接收码率、到达间隔抖动；通过 sendFeedback 回调发 FLFB。
+- 维护首个到达去重序列集合，统计周期内 received/lost/NACK 数、接收码率、到达间隔抖动；通过 sendFeedback 回调发 FLFB。v0.3 起 `getStats()` 额外暴露 `fragsReceived`（累计接收分片数），供质量面板的「UDP 分片」指标使用，不改变 NACK/缓冲算法。
 - 抖动缓冲到期输出完整帧；每帧只输出一次，帧完成后才释放；传递给 onFrame 的帧由上层（webContents.send）序列化，不保留引用。
 
 CastUdpReceiver（网络壳）：
@@ -198,6 +198,13 @@ AbrController 的 allowResolutionChanges 决定是否允许改变分辨率（Cas
 - 手动模式：启动时的目标码率即峰值，不随时间变化；Android 13 及以下分辨率会因屏幕旋转/尺寸变化而重建，Android 14+ 旋转/尺寸变化会安全结束投屏并提示重新发起。
 - 每次动作都写一条「ABR ...」日志，包含目标码率、缩放、丢包、RTT、NACK、重传计数，便于离线复盘。Android 14+ 的缩放字段固定为 100%，只应在码率维度变化。
 
+### 5.5 手动恢复画质（v0.3）
+
+- Windows 质量面板的「恢复画质」发送 `cast.abr_restore{castId}`（加密控制通道）。
+- 手机端收到后按 §5.3 的既有恢复顺序执行（优先码率，其次分辨率），不改变 ABR 阈值、步长或频率，也不重建采集会话。
+- 旧客户端忽略该消息；Windows 仍提示"请求已发送"，但面板需以实际码率/分辨率判断是否生效。
+- 自动降档路径完全不变：弱网时仍由 §5.1/§5.2 触发，本次不新增自动策略。
+
 ## 6. Windows 解码与 GPU 渲染
 
 核心文件：[h264Player.ts](../windows/src/renderer/src/h264Player.ts)、[projection.tsx](../windows/src/renderer/src/projection.tsx)、[avc.ts](../windows/src/shared/avc.ts)。
@@ -217,6 +224,7 @@ AbrController 的 allowResolutionChanges 决定是否允许改变分辨率（Cas
 - 渲染进程创建 WebGL2 上下文（antialias=false、desynchronized=true、high-performance、preserveDrawingBuffer=true），在一次纹理上传后直接 drawArrays(TRIANGLE_STRIP) 绘制全屏四边形。
 - 纹理来源是 VideoFrame：Chromium 将解码输出上传/转换成纹理，YUV→RGB 与合成在 GPU 侧完成；绘制后立即关闭 VideoFrame，不再排队。
 - 纹理坐标做上下翻转，画布宽高跟随 frame.displayWidth/displayHeight；CSS object-fit: contain 保持比例。
+- v0.3 起在 `texImage2D + drawArrays` 前后采样 `performance.now()`，按 1 秒窗口平均为 `PlayerStats.renderMs`（GPU 异步完成，属于下界估计）；无样本时为 `null`，质量面板显示「不可用」而不是 0。
 - preserveDrawingBuffer=true 使批注截图、冻结显示、2× 放大镜采样当前 WebGL 画布稳定可用。
 - 冻结按钮只停止把新解码帧画到画布，UDP 接收、NACK、抖动缓冲与解码继续；解冻后显示下一帧。批注/放大镜/截图/远程输入仍沿用原有叠加层。
 - WebGL 上下文丢失会上报为播放器错误并终止本次投屏，避免黑屏挂起。
@@ -271,10 +279,17 @@ AbrController 的 allowResolutionChanges 决定是否允许改变分辨率（Cas
 | 位置 | 文件 | 内容 |
 | ---- | ---- | ---- |
 | Android | Android/data/tech.fengli.app/files/cast-log.txt | 录屏授权、编码器选择/配置、关键帧/SPS/PPS、UDP 就绪、ABR 动作、失败与降级、每秒「发送统计」 |
-| Windows | %APPDATA%\fengli-desktop\cast-stats.log | 每秒 phone->pc：width/height/fps/kbps/rttMs/decodeMs/jitterMs/bufferMs/lossPermille/nack/recvFrames/drops；pc->phone：旧链路发送统计 |
-| Windows | %APPDATA%\fengli-desktop\cast-sdp.log | 仅旧版 WebRTC 链路（电脑→手机）的 SDP 记录 |
-| Windows | 应用日志/控制台 | 接收就绪、UDP 绑定/异常、关键帧恢复（仅原因）、播放器错误、投屏停止 |
+| Windows | %APPDATA%\fengli-desktop\logs\app.log | 应用日志：配对/授权/连接码/诊断/安全告警（v0.3 起统一走 LogSink） |
+| Windows | %APPDATA%\fengli-desktop\logs\cast-stats.log | 每秒 phone->pc：width/height/fps/kbps/rttMs/decodeMs/renderMs/jitterMs/bufferMs/lossPermille/nack/recvFrames/frags/drops；pc->phone 旧链路发送统计 |
+| Windows | %APPDATA%\fengli-desktop\logs\cast-sdp.log | 仅旧版 WebRTC 链路（电脑→手机）的 SDP 记录 |
+| Windows | 控制台 | 接收就绪、UDP 绑定/异常、关键帧恢复（仅原因）、播放器错误、投屏停止 |
 | Android 界面 | 投屏卡片 | 分辨率、实际发送 fps、码率、RTT、硬编/软编、编码器名、ABR 缩放比例、丢包率 |
+
+v0.3 日志策略：
+
+- `LogSink` 负责写入与轮转：`app.log`/`cast-stats.log` 默认 8MB×5（设置可调 1–64MB），`cast-sdp.log` 4MB×2；
+- 写入前脱敏连接码、token、私钥、公钥原文与用户目录；本地日志保留 IP 便于排查，诊断包导出时才掩码；
+- 旧路径 `%APPDATA%\fengli-desktop\cast-stats.log` / `cast-sdp.log` 不再新增，历史文件可手动删除；诊断包只收集 `logs/` 目录。
 
 Android 发送统计（每秒一条）示例字段：
 
@@ -285,7 +300,7 @@ Android 发送统计（每秒一条）示例字段：
 Windows phone->pc（每秒一条）示例字段：
 
 ~~~
-phone->pc width=1920 height=1080 fps=60 kbps=8050 decodeMs=3.4 jitterMs=0.8 bufferMs=14 lossPermille=0 nack=0 recvFrames=60 drops=0
+phone->pc width=1920 height=1080 fps=60 kbps=8050 decodeMs=3.4 renderMs=1.2 jitterMs=0.8 bufferMs=14 lossPermille=0 nack=0 recvFrames=60 frags=1820 drops=0
 ~~~
 
 排查建议：

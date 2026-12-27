@@ -12,11 +12,37 @@ export interface BridgeStatus {
   pairingCode: string | null
   expiresAt: string | null
   deviceName: string
+  /** v2 只读扩展（插件按字段存在性判断，不硬依赖版本号） */
+  bridgeVersion?: number
+  codeState?: string
+  codeHint?: string
+  codeExpiresAt?: string | null
+  activeCodes?: number
+  lastPairResult?: {
+    result: string
+    at: string
+    deviceNameMasked?: string
+    failReason?: string
+  } | null
+  permSummary?: string[]
+}
+
+export interface BridgeRecord {
+  auditId: string
+  codeId?: string
+  deviceNameMasked?: string
+  platform?: string
+  netType?: string
+  result: string
+  failReason?: string
+  at: number
 }
 
 interface BridgeDeps {
   getStatus: () => BridgeStatus
   refreshCode: () => PairingCodeInfo
+  /** 可选：最近连接记录（不含 IP / 指纹 / 码值） */
+  getRecords?: (limit: number) => BridgeRecord[]
 }
 
 export class LocalBridge extends EventEmitter {
@@ -108,13 +134,20 @@ export class LocalBridge extends EventEmitter {
     if (!st) return {}
     return {
       service: 'fengli-localbridge',
-      version: 1,
+      version: 2,
       clientRunning: st.clientRunning,
       componentEnabled: st.componentEnabled,
       connectedDevices: st.connectedDevices,
       pairingCode: st.pairingCode,
       expiresAt: st.expiresAt,
       deviceName: st.deviceName,
+      bridgeVersion: st.bridgeVersion ?? 2,
+      codeState: st.codeState ?? (st.pairingCode ? 'pending' : 'none'),
+      codeHint: st.codeHint ?? '••••••',
+      codeExpiresAt: st.codeExpiresAt ?? st.expiresAt,
+      activeCodes: st.activeCodes ?? (st.pairingCode ? 1 : 0),
+      lastPairResult: st.lastPairResult ?? null,
+      permSummary: st.permSummary ?? [],
       serverTime: new Date().toISOString()
     }
   }
@@ -156,7 +189,7 @@ export class LocalBridge extends EventEmitter {
       res.end(
         JSON.stringify({
           name: '枫连 · 连接码',
-          version: '0.1.1',
+          version: '0.1.2',
           size: { default: [2, 1], min: [1, 1] },
           refresh: 'sse-10s'
         })
@@ -177,6 +210,15 @@ export class LocalBridge extends EventEmitter {
     if (req.method === 'GET' && url.pathname === '/v1/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(this.statusJson()))
+      return
+    }
+
+    // 只读连接记录（不含 IP / 指纹 / 码值），供插件展示"上次连接失败原因"
+    if (req.method === 'GET' && url.pathname === '/v1/access/records') {
+      const requested = Number(url.searchParams.get('limit') ?? 20)
+      const limit = Number.isFinite(requested) ? Math.min(50, Math.max(1, Math.floor(requested))) : 20
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ records: this.deps?.getRecords?.(limit) ?? [] }))
       return
     }
 

@@ -1,6 +1,6 @@
 {
   "name": "fengli-desktop",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "枫连 Windows 桌面客户端：局域网手机互联、双向投屏、文件互传、ClassIsland 组件服务",
   "main": "./out/main/index.js",
   "author": "Fengli",
@@ -11,7 +11,7 @@
     "build": "electron-vite build",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
-    "test": "tsx --tsconfig tsconfig.node.json --test src/main/__tests__/core.test.ts src/main/__tests__/cast.test.ts src/main/__tests__/turn.test.ts",
+    "test": "tsx --tsconfig tsconfig.node.json --test src/main/__tests__/core.test.ts src/main/__tests__/cast.test.ts src/main/__tests__/turn.test.ts src/main/__tests__/access.test.ts src/main/__tests__/quality.test.ts src/main/__tests__/diag.test.ts src/main/__tests__/guard.test.ts",
     "test:renderer": "node test/renderer-smoke/run.mjs",
     "dist": "electron-vite build && electron-builder --win --dir && node scripts/clean-dist-artifacts.mjs",
     "dist:installer": "electron-vite build && electron-builder --win nsis && node scripts/clean-dist-artifacts.mjs"

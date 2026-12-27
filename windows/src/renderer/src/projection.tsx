@@ -152,7 +152,8 @@ export default function Projection() {
             kbps: n?.recvKbps ?? 0,
             rttMs: 0,
             jitterMs: n?.bufferMs,
-            decodeMs: p.decodeMs
+            decodeMs: p.decodeMs,
+            renderMs: p.renderMs ?? undefined
           })
         },
         onError: (message) => {

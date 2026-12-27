@@ -6,7 +6,7 @@
 
 枫连使用自研的投屏内核（类 scrcpy 思路），不依赖任何第三方投屏服务：手机端直接采集并硬编 H.264，通过自定义 RTP/UDP 视频流送到电脑端解码渲染；配对、控制信令与文件传输走独立的 TCP 通道，并全程加密。
 
-当前版本 v0.2.1，提供 Android 客户端与 Windows 客户端。
+当前版本 v0.3.0：Windows 端新增连接码安全增强、连接质量面板与一键诊断包；Android 端协议保持兼容（`proto=1`，新字段均可选）。
 
 | | |
 | --- | --- |
@@ -26,7 +26,10 @@
 - **防重放**：加密帧带单调递增序号，回退或重复的序号直接丢弃。
 - **私钥保护**：Android 私钥存入 Android Keystore（仅签名用途、不可导出）；Windows 私钥经 Electron safeStorage 加密存储（Windows 底层为 DPAPI）。
 - **双因子配对**：6 位连接码 + 电脑端人工确认，配对成功后绑定设备公钥。
+- **连接码安全（v0.3）**：5/10/20 分钟与「今日内」四档有效期、单次使用、设备绑定（指纹/网段/网络类型/平台/名称）、手动作废、完整审计记录；码值只存哈希，不落明文。
+- **权限二次校验（v0.3）**：可创建仅查看状态/仅投屏/仅远控/仅文件/仅剪贴板/仅 CLI/完整权限的连接码；被控端 `SessionGuard` 对每条指令再次校验，重连不会"恢复全权"。
 - **指令强校验**：控制指令按白名单放行，并校验 `castId` / `taskId` 与当前 `peer.deviceId` 的绑定关系，非法指令直接丢弃。
+- **诊断脱敏（v0.3）**：诊断包不采集连接码/二维码/私钥/会话密钥/token/用户文件，公钥替换为指纹，路径脱敏，IP 默认掩码。
 - **文件安全**：路径穿越防护、危险扩展名需人工确认、SHA-256 校验、chunk 级断点续传。
 - **本地桥接隔离**：LocalBridge 仅监听 `127.0.0.1`，要求 Bearer 令牌、拒绝携带 Origin 的请求，并使用一次性 CSRF nonce。
 - **全局急停**：`Ctrl + Shift + F12` 立即停止投屏。
@@ -50,6 +53,20 @@
 - 手机 ⇄ 电脑双向多文件传输，显示进度与速度，支持取消与重试。
 - 单文件上限 20 GB；传输完成后做 SHA-256 校验。
 - 中断后可在同一配对会话内断点续传。
+
+### 连接质量面板（v0.3）
+
+- 实时显示延迟、抖动、丢包、带宽、帧率、分辨率、编码/解码/渲染耗时、UDP 重传与分片、连接耗时、重连次数与断开原因。
+- 自动识别局域网 / Tailscale / ZeroTier / EasyTier / WireGuard、出口网卡、网段与是否经网关。
+- 无法测量的指标显示「不可用」，不显示误导性的 0；提供最近约 2 分钟的趋势曲线。
+- 弱网仍由既有 ABR 自动降档，面板提供「恢复画质」手动入口。
+- 网络诊断区分：网络不可达 / 端口拦截 / 虚拟网卡异常 / 配对失效 / 鉴权失败 / 媒体协商失败。
+
+### 诊断包（v0.3）
+
+- 设置页一键导出 ZIP：版本、系统、网络、配对、会话、日志、崩溃索引、连接质量、配置摘要与导出时间。
+- 导出前统一脱敏，生成后回读校验 CRC 与清单；支持本地保存、定位文件、复制摘要与可选的 https 上传。
+- 日志自动轮转并限制大小（默认 8MB×5 / 4MB×2），写入前即脱敏。
 
 ---
 
@@ -228,6 +245,10 @@ cd android
 
 - [通信协议](docs/protocol.md)
 - [投屏内核架构](docs/streaming.md)
+- [连接码与权限模型](docs/access-control.md)
+- [连接质量与诊断包](docs/diagnostics.md)
+- [隐私说明](docs/privacy.md)
+- [三项功能设计契约](docs/three-features-design.md)
 - [M1 信任固定说明](docs/security-m1-trust-pinning.md)
 - [可选的 TURN 中继配置](docs/turn-relay.md)
 - [测试清单](docs/test-checklist.md)
@@ -235,11 +256,31 @@ cd android
 
 ---
 
+## 📝 更新日志
+
+### v0.3.0（Windows 桌面端 + ClassIsland 插件）
+
+- 连接码安全增强：四档有效期、单次使用、设备绑定、手动作废、使用记录、临时权限与 SessionGuard 二次校验；旧数据自动迁移，码值只存哈希。
+- 连接质量面板：统一指标模型（`null` = 不可用）、网络类型/网卡/网段识别、历史趋势、异常提示、手动恢复画质与网络诊断。
+- 诊断包：一键导出 ZIP（自研 ZIP 写入/回读校验）、字段级脱敏、日志轮转、复制摘要与可选 https 上传。
+- ClassIsland 插件 0.1.2.0：支持待使用/已使用/已过期/已作废/绑定不匹配/连接失败六态，不显示倒计时进度条。
+- 文档：新增 [access-control.md](docs/access-control.md)、[diagnostics.md](docs/diagnostics.md)、[privacy.md](docs/privacy.md)，同步 protocol/streaming/test-checklist。
+- 兼容性：控制协议 `proto=1`，新字段全部可选；ECDSA/ECDH/AES-256-GCM、公钥固定与媒体面安全边界未改动。
+- 未包含：剪贴板/CLI 能力实现、Android 端 UI 适配、.NET 10 迁移、iOS/macOS 端。
+
+### v0.2.1
+
+- 自研 RTP/UDP 投屏内核、NACK/关键帧恢复、动态抖动缓冲与 ABR。
+- 加密配对（ECDSA/ECDH/AES-256-GCM）、M1 公钥固定、M2 指令归属校验。
+- LocalBridge 与 ClassIsland 连接码组件。
+
+---
+
 ## 🤝 贡献与反馈
 
 枫连反馈计划：欢迎任何形式的反馈与贡献。
 
-- **问题反馈**：在仓库 Issues 中或于微信公众号Maple802171置顶文档公布方式，或于X账号Maple_802171私信留言提交，附上两端版本号、系统版本、复现步骤，以及相关日志（手机端 `cast-log.txt`、电脑端 `%APPDATA%\fengli-desktop\cast-stats.log`）。
+- **问题反馈**：在仓库 Issues 中或于微信公众号Maple802171置顶文档公布方式，或于X账号Maple_802171私信留言提交，附上两端版本号、系统版本、复现步骤，以及相关日志（手机端 `cast-log.txt`、电脑端设置页「导出诊断包」生成的 ZIP）。
 - **功能建议**：在 Discussions 中发起讨论，先对齐思路再动手实现。
 - **代码贡献**：提交 Pull Request 前请确保 `npm run typecheck` 与 `npm run test`（Windows）、`./gradlew testDebugUnitTest`（Android）通过。
 - **安全问题**：请勿公开提交安全漏洞，优先通过私下渠道联系维护者。
