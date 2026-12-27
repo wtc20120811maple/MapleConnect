@@ -35,6 +35,7 @@ export interface QualitySample {
   renderMs: Metric
   udp: {
     nackSent: Metric
+    nacksReceived: Metric
     resends: Metric
     framesDropped: Metric
     fragSent: Metric

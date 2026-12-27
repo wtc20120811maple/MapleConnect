@@ -59,6 +59,7 @@ export interface QualityRaw {
   decodeMs?: number | null
   renderMs?: number | null
   nackSent?: number | null
+  nacksReceived?: number | null
   resends?: number | null
   framesDropped?: number | null
   fragSent?: number | null
@@ -112,6 +113,7 @@ export function buildQualitySample(raw: QualityRaw): QualitySample {
     renderMs: metric(raw.renderMs && raw.renderMs > 0 ? raw.renderMs : null, 'webgl', now),
     udp: {
       nackSent: metric(raw.nackSent, 'rtp-nack', now),
+      nacksReceived: metric(raw.nacksReceived, 'sender-nack', now),
       resends: metric(raw.resends, 'udp-retransmit', now),
       framesDropped: metric(raw.framesDropped, 'rtp-jitter', now),
       fragSent: metric(raw.fragSent, 'udp-frag', now),

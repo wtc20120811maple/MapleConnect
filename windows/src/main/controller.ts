@@ -750,6 +750,7 @@ export class Controller {
       decodeMs: p.decodeMs,
       renderMs: p.renderMs,
       nackSent: p.nackSent,
+      nacksReceived: num(sender.nacksReceived),
       resends: num(sender.resends),
       framesDropped: p.framesDropped,
       fragSent: num(sender.fragSent),

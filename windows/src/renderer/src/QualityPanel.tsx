@@ -173,6 +173,7 @@ export function QualityPanel({ sample }: { sample: QualitySample | null }): JSX.
         <MetricCell label="解码耗时" value={fmt(sample.decodeMs, ' ms')} hint={tip(sample.decodeMs)} />
         <MetricCell label="渲染耗时" value={fmt(sample.renderMs, ' ms')} hint={tip(sample.renderMs)} />
         <MetricCell label="UDP NACK" value={fmt(sample.udp.nackSent)} hint={tip(sample.udp.nackSent)} />
+        <MetricCell label="收到 NACK" value={fmt(sample.udp.nacksReceived)} hint={tip(sample.udp.nacksReceived)} />
         <MetricCell label="UDP 重传" value={fmt(sample.udp.resends)} hint={tip(sample.udp.resends)} />
         <MetricCell label="丢帧" value={fmt(sample.udp.framesDropped)} hint={tip(sample.udp.framesDropped)} />
         <MetricCell label="接收分片" value={fmt(sample.udp.fragRecv)} hint={tip(sample.udp.fragRecv)} />

@@ -122,7 +122,30 @@ ts 为毫秒级 Unix 时间戳，双方允许 ±5 分钟时钟偏差；超出范
 | session.kick | 电脑 → 手机 | reason, code?（`perm_revoked`\|`code_revoked`\|`security_violation`） |
 | perm.update | 电脑 → 手机 | perm, permRequested?, grantId, reason:"operator_change"\|"revoked", effectiveAt（v0.3；旧客户端忽略） |
 | cast.abr_restore | 电脑 → 手机 | castId（请求按既有 ABR 逻辑恢复画质，不改变算法参数） |
-| sender.stats | 手机 → 电脑 | castId?, fps?, kbps?, targetKbps?, encodeMs?, resends?, fragSent?（可选遥测，缺失即「不可用」） |
+| sender.stats | 手机 → 电脑 | 可选编码/发送遥测，字段见下方「sender.stats 字段」；当前 Android 端尚未发送该消息，Windows 已实现消费，缺失字段显示「不可用」 |
+
+#### sender.stats 字段（手机 → 电脑，可选遥测）
+
+| 字段 | 类型 | 含义 | Android 现状（`CastSender.SenderStats`） | Windows 消费 |
+| --- | --- | --- | --- | --- |
+| `castId` | string? | 所属投屏会话；缺失时按当前会话归属设备校验 | 未发送 | 必须等于当前 castId，且来源设备必须是会话归属设备 |
+| `fps` | number? | 编码/发送帧率 | 有 `fps` | 质量面板「编码帧率」 |
+| `kbps` | number? | 实际发送码率 | 有 `kbps` | 「发送带宽」 |
+| `targetKbps` | number? | ABR 目标码率 | 有 `targetKbps` | 「目标码率」 |
+| `encodeMs` | number? | 单帧编码耗时 | **无**（仅写 `cast-log.txt`，未进入 `SenderStats`） | 「编码耗时」；缺失为「不可用」 |
+| `nacksReceived` | number? | 发送端收到的 NACK 次数 | 有 `nacksReceived` | 质量面板「收到 NACK」 |
+| `resends` | number? | 发送端重传次数 | 有 `resends` | 「UDP 重传」 |
+| `scalePercent` | number? | ABR 当前分辨率缩放百分比 | 有 `scalePercent` | 仅保留原始遥测，面板不展示（面板以接收侧分辨率/码率为准） |
+| `encoder` | string? | 编码器名称 | 有 `encoderName`（键名不同，发送时需映射为 `encoder`） | 仅保留原始遥测，面板不展示（手机端 UI/日志展示） |
+| `hardware` | boolean? | 是否硬编 | 有 `hardware` | 仅保留原始遥测，不参与安全/降档判定 |
+| `framesSent` | number? | 累计发送帧数 | **无**（当前只有 fps） | 未展示；避免与接收侧 `recvFrames` 混淆 |
+| `fragSent` | number? | 累计发送分片数 | **无**（`NetSnapshot` 只有 `packetsSent`） | 「发送分片」；缺失为「不可用」 |
+
+说明：
+
+- 当前 Android 端**没有发送 `sender.stats`**，因此 Windows 质量面板的编码帧率/发送带宽/目标码率/编码耗时/收到 NACK/重传/发送分片均显示「不可用」；字段值缺失一律不得用 0 代替。
+- `encoder` 与 `encoderName` 键名差异需由 Android 侧发送时统一为 `encoder`；`framesSent`、`fragSent`、`encodeMs` 若要展示，需先扩展 `SenderStats`（本次未改 Android）。
+- 新字段均为可选；旧客户端不发送该消息时，Windows 不报错、不断开连接。
 
 seq 为每条加密消息的单调序号（接收方丢弃重复/回退消息）。
 

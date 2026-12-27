@@ -67,6 +67,7 @@ test('QualitySample：缺失字段一律不可用，不填 0', () => {
   })
   assert.equal(sample.latency.controlRttMs.v, null)
   assert.equal(sample.jitterMs.v, null)
+  assert.equal(sample.udp.nacksReceived.v, null)
   assert.equal(sample.decodeMs.v, null)
   assert.equal(sample.renderMs.v, null)
   assert.equal(sample.bandwidth.capacityKbps.v, null)
