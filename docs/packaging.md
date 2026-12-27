@@ -13,8 +13,8 @@ v0.3.0 发布前，下列位置必须一致：
 | windows/package.json version | 0.3.0 |
 | windows/package-lock.json 顶层 version 与 packages[""] version | 0.3.0 |
 | classisland-plugin/FengliClassIsland.csproj Version 与 manifest.yml version | 0.1.2.0 |
-| android/app/build.gradle.kts versionName / versionCode | 0.2.1 / 5（Android 端本次未改） |
-| AppSession.VERSION（Android 控制通道版本与更新日志判断） | 0.2.1（仅 Windows 端发版时保持不变） |
+| android/app/build.gradle.kts versionName / versionCode | 0.3.0 / 6 |
+| AppSession.VERSION（Android 控制通道版本与更新日志判断） | 0.3.0 |
 | Android 更新日志（ClassModeScreens.kt）与 Windows 更新日志（App.tsx） | Windows 侧新增 v0.3.0 三项功能说明 |
 | README 标题与限制说明 | v0.3.0 |
 

@@ -36,6 +36,14 @@ public sealed record BridgePairResult(
     string? FailReason
 );
 
+/// <summary>最近一次 session.kick（电脑主动断开）的 code/reason</summary>
+public sealed record BridgeKick(
+    string Code,
+    string Reason,
+    DateTimeOffset? At,
+    string? DeviceNameMasked
+);
+
 public sealed record BridgeSnapshot(
     BridgeState State,
     string? Code,
@@ -43,7 +51,8 @@ public sealed record BridgeSnapshot(
     int ConnectedDevices,
     string CodeState = BridgeCodeState.None,
     BridgePairResult? LastPairResult = null,
-    IReadOnlyList<string>? PermSummary = null
+    IReadOnlyList<string>? PermSummary = null,
+    BridgeKick? LastKick = null
 )
 {
     public static readonly BridgeSnapshot Offline =
@@ -335,6 +344,24 @@ public sealed class LocalBridgeClient : IHostedService, IDisposable
             }
         }
 
+        BridgeKick? lastKick = null;
+        if (root.TryGetProperty("lastKick", out var lk) && lk.ValueKind == JsonValueKind.Object)
+        {
+            var code = lk.TryGetProperty("code", out var lkc) ? lkc.GetString() : null;
+            var reason = lk.TryGetProperty("reason", out var lkr) ? lkr.GetString() : null;
+            DateTimeOffset? at = null;
+            if (lk.TryGetProperty("at", out var lka) && lka.ValueKind == JsonValueKind.String &&
+                DateTimeOffset.TryParse(lka.GetString(), out var atParsed))
+            {
+                at = atParsed;
+            }
+            var masked = lk.TryGetProperty("deviceNameMasked", out var lkn) ? lkn.GetString() : null;
+            if (!string.IsNullOrEmpty(code))
+            {
+                lastKick = new BridgeKick(code!, reason ?? string.Empty, at, masked);
+            }
+        }
+
         var state = !enabled
             ? BridgeState.Disabled
             : connected > 0
@@ -347,7 +374,8 @@ public sealed class LocalBridgeClient : IHostedService, IDisposable
             connected,
             enabled ? codeState : BridgeCodeState.Disabled,
             lastPair,
-            perms
+            perms,
+            lastKick
         );
     }
 

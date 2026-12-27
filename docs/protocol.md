@@ -109,7 +109,7 @@ ts 为毫秒级 Unix 时间戳，双方允许 ±5 分钟时钟偏差；超出范
 | screen.blackout | 电脑 → 手机 | castId, state:"active"\|"failed"\|"" , reason? |
 | screen.stop | 双向 | castId, reason |
 | screen.state | 双向 | castId, state:"streaming"\|"ended"；手机→电脑在发送端首帧发出后发 streaming |
-| screen.stats | 电脑 → 手机 | castId, width,height,fps,kbps, jitterMs?, bufferMs?, lossPermille?, nack?, rttMs?（约每 2s；手机→电脑的统计仅作日志与兼容字段） |
+| screen.stats | 电脑 → 手机 | 约每 2s：castId, width, height, fps, kbps, rttMs, decodeMs, renderMs, connectMs, reconnects, jitterMs?, bufferMs?, lossPermille?, nack?, fragRecv?, netType, subnet, diagCode（不可测量字段显式 `null`，接收端显示「不可用」；v0.3 新增字段对旧客户端可忽略） |
 | input.event | 双向 | 远程操控，坐标均为画面归一化值 0..1：kind:"tap",x,y、kind:"swipe",x1,y1,x2,y2,duration、kind:"scroll",x,y,dy、kind:"key",action:"back"\|"home"\|"recents" |
 | rtc.offer / rtc.answer | 双向 | 仅电脑→手机（实验性）使用：castId, sdp（SDP 为纯字符串） |
 | rtc.ice | 双向 | 仅电脑→手机使用：castId, candidate:{candidate,sdpMid,sdpMLineIndex} |
@@ -276,6 +276,8 @@ seq 为每条加密消息的单调序号（接收方丢弃重复/回退消息）
   "codeHint": "••••••", "codeExpiresAt": "2026-12-12T12:05:00Z", "activeCodes": 1,
   "lastPairResult": {"result":"binding_mismatch","at":"2026-12-12T11:59:00Z",
     "deviceNameMasked":"小*…","failReason":"platform_mismatch"},
+  "lastKick": {"code":"perm_revoked","reason":"临时授权已撤销",
+    "at":"2026-12-12T11:58:00Z","deviceNameMasked":"小*…"},
   "permSummary": ["status.view","screen.cast"],
   "serverTime": "2026-12-12T12:00:00Z"
 }
@@ -284,6 +286,7 @@ seq 为每条加密消息的单调序号（接收方丢弃重复/回退消息）
 - 旧字段保持不变；新增字段缺失时插件按"有码=pending、无码=none"回退。
 - `pairingCode` 仅在 `codeState=pending`（或仍有可用码）时非空；`binding_mismatch`/`failed` 也会返回当前码，便于重试。
 - `/v1/access/records` 返回 `{records:[{auditId,codeId,deviceNameMasked,platform,netType,result,failReason,at}]}`，设备名已掩码。
+- `lastKick` 来自 `session.kick{code}`（`perm_revoked|code_revoked|security_violation`），设备名已掩码；插件据 `code` 显示"授权已撤销/连接码已作废/安全校验失败"，10 分钟内有效。
 
 ## 8. 协议版本与兼容性
 

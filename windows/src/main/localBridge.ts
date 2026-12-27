@@ -25,6 +25,13 @@ export interface BridgeStatus {
     failReason?: string
   } | null
   permSummary?: string[]
+  /** 最近一次主动断开（session.kick.code），设备名已掩码 */
+  lastKick?: {
+    code: string
+    reason: string
+    at: string
+    deviceNameMasked?: string
+  } | null
 }
 
 export interface BridgeRecord {

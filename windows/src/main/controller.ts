@@ -53,6 +53,7 @@ import { listInterfaces, peerSubnet, resolveRoute } from './netInfo'
 import { PairingCodeManager } from './pairing'
 import { effectiveCapabilities, normalizeRequested } from './permissions'
 import { buildQualitySample, QualityStore } from './quality'
+import { SenderTelemetry } from './senderTelemetry'
 import { redactPath, maskDeviceName } from './redact'
 import { SessionGuard, type LocalAction, type LocalContext, type SecurityAlert } from './sessionGuard'
 import { Store } from './store'
@@ -128,7 +129,10 @@ export class Controller {
     }
   >()
   private lastQuality: QualitySample | null = null
-  private senderStats: Record<string, unknown> | null = null
+  /** 发送端遥测按 castId 隔离；会话结束即清空，避免串到下一次投屏 */
+  private senderStats = new SenderTelemetry()
+  /** 最近一次主动断开（session.kick.code），供 LocalBridge/插件展示 */
+  private lastKick: { code: string; reason: string; at: number; deviceId: string } | null = null
   private lastDiagSummary = ''
   private lastDiagZip: Buffer | null = null
 
@@ -164,6 +168,28 @@ export class Controller {
     this.guard = new SessionGuard(this.control)
     this.transfers = new TransferManager(this.control, this.store, this.guard)
     this.cast = new CastManager(this.control, this.dialogs, this.store, this.guard, this.logs)
+    // screen.stats 的会话/网络/诊断上下文（媒体核心不持有这些数据）
+    this.cast.setStatsContextProvider((deviceId, p) => {
+      const peer = this.control.findPeerByDevice(deviceId)
+      const st = this.sessionStats.get(deviceId)
+      const route = peer ? resolveRoute(peer.ip) : null
+      const diag = classifyNetwork({
+        lossPermille: p.lossPermille ?? null,
+        jitterMs: p.jitterMs ?? null,
+        rttMs: p.rttMs ?? null,
+        fps: p.fps,
+        virtualEgress: Boolean(route?.virtual),
+        hasFrames: p.fps > 0,
+        controlOk: Boolean(peer)
+      }).code
+      return {
+        connectMs: st?.connectMs ?? null,
+        reconnects: st?.reconnects ?? null,
+        netType: route?.kind ?? 'unknown',
+        subnet: peer && route ? peerSubnet(peer.ip, route) : route?.subnet ?? null,
+        diagCode: diag
+      }
+    })
   }
 
   private loadIdentity(): IdentityKeyPair {
@@ -319,7 +345,15 @@ export class Controller {
             failReason: last.failReason
           }
         : null,
-      permSummary: ready?.perm ? [...ready.perm] : primary?.permEffective ?? []
+      permSummary: ready?.perm ? [...ready.perm] : primary?.permEffective ?? [],
+      lastKick: this.lastKick
+        ? {
+            code: this.lastKick.code,
+            reason: this.lastKick.reason,
+            at: new Date(this.lastKick.at).toISOString(),
+            deviceNameMasked: maskDeviceName(this.store.findDevice(this.lastKick.deviceId)?.name)
+          }
+        : null
     }
   }
 
@@ -368,6 +402,11 @@ export class Controller {
     this.classService.on('notice', (message: string, tone: string) => {
       this.snackbar(message, tone as 'info' | 'warn' | 'error' | 'success')
     })
+    this.control.on('kicked', ({ deviceId, reason, code, at }) => {
+      this.lastKick = { code, reason, at, deviceId }
+      this.emitLog('warn', `[安全] 已断开设备 ${deviceId}：${reason}（${code}）`)
+      this.bridge.pushStatus()
+    })
     this.control.on('peer-ready', (peer) => {
       if (peer.deviceId) {
         const prev = this.sessionStats.get(peer.deviceId)
@@ -394,6 +433,7 @@ export class Controller {
         this.quality.finalize(deviceId)
         this.cast.onDeviceDisconnected(deviceId)
         this.transfers.failByDevice(deviceId)
+        this.senderStats.clear()
       }
       this.broadcastState()
       this.bridge.pushStatus()
@@ -403,6 +443,7 @@ export class Controller {
       void this.dispatchControl(peer, msg as Record<string, unknown>)
     })
     this.cast.on('stopped', (reason: string) => {
+      this.senderStats.clear()
       this.refreshTrayMenu()
       this.snackbar(`投屏已停止：${reason}`, 'info')
     })
@@ -467,10 +508,11 @@ export class Controller {
         break
       case 'session.kick':
         break
-      case 'sender.stats':
-        // 发送端遥测：仅用于质量面板的编码耗时/目标码率/分片计数
-        this.senderStats = msg
+      case 'sender.stats': {
+        // 只接受当前投屏会话所属设备的遥测，按 castId 隔离
+        this.senderStats.accept(this.cast.active, peer.deviceId, msg)
         break
+      }
       default:
         break
     }
@@ -687,7 +729,7 @@ export class Controller {
       st.connectMs = Math.max(0, st.firstFrameAt - st.connectAt)
     }
     const route = peer ? resolveRoute(peer.ip) : null
-    const sender = this.senderStats ?? {}
+    const sender = this.senderStats.get(active.castId)
     const num = (v: unknown): number | null =>
       typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null
     const sample = buildQualitySample({

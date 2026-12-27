@@ -192,6 +192,7 @@ Windows 只把它当作展示用能力标签，不参与任何安全判定。
 | `activeCodes` | 当前可用码数量 |
 | `lastPairResult` | `{result, at, deviceNameMasked, failReason}`，设备名已掩码 |
 | `permSummary` | 当前在线设备的能力 ID 数组 |
+| `lastKick` | 最近一次 `session.kick`：`{code, reason, at, deviceNameMasked}`，`code` ∈ `perm_revoked/code_revoked/security_violation` |
 
 新增只读端点 `GET /v1/access/records?limit=20`，返回 `{auditId,codeId,deviceNameMasked,platform,netType,result,failReason,at}`，不含 IP/指纹/码值。
 
@@ -205,6 +206,7 @@ Windows 只把它当作展示用能力标签，不参与任何安全判定。
 | 已作废 | `连接码 已作废 · 点击生成新码` |
 | 绑定不匹配 | `连接码 绑定不匹配 · 点击重试` |
 | 连接失败 | `连接码 连接失败 · 点击重试` |
+| 被电脑断开 | 按 `lastKick.code`：`临时授权已撤销`/`连接码已作废`/`安全校验失败`（10 分钟内） |
 | 未启用/未运行/授权失败 | 保持原有文案 |
 
 插件点击连接码调用 `/v1/pairing-code/refresh`（Bearer + CSRF nonce），生成一张默认档位、完整权限的新码；**插件不显示倒计时进度条**。

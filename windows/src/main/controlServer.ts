@@ -213,6 +213,12 @@ export class ControlServer extends EventEmitter {
 
   kick(deviceId: string, reason: string, code?: 'perm_revoked' | 'code_revoked' | 'security_violation'): void {
     const peer = this.findPeerByDevice(deviceId)
+    this.emit('kicked', {
+      deviceId,
+      reason,
+      code: code ?? (reason === 'security_violation' ? 'security_violation' : 'unknown'),
+      at: Date.now()
+    })
     if (!peer) return
     this.send(peer, { t: 'session.kick', reason, ...(code ? { code } : {}) })
     setTimeout(() => peer.ws.terminate(), 200)

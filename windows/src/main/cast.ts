@@ -13,6 +13,7 @@ import type { Store } from './store'
 import type { LogSink } from './logSink'
 import { createCaptureWindow, createProjectionWindow } from './windows'
 import { inputInjector } from './inputInjector'
+import { buildScreenStatsPayload, type ScreenStatsContext } from './screenStats'
 import { monitorPower } from './monitorPower'
 import {
   filterPhysicalDisplays,
@@ -100,6 +101,22 @@ export class CastManager extends EventEmitter {
   private receiverStats: ReceiverStats | null = null
   /** 投影窗口播放器初始化失败时的错误信息 */
   private projectionStartError = ''
+  /**
+   * 质量/会话上下文提供者（由 Controller 注入）：
+   * screen.stats 需要 connectMs/reconnects/netType/subnet/diagCode，这些数据不在媒体接收核心里。
+   */
+  private statsContext:
+    | ((
+        deviceId: string,
+        p: { fps: number; lossPermille?: number; jitterMs?: number; rttMs?: number }
+      ) => ScreenStatsContext)
+    | null = null
+
+  setStatsContextProvider(
+    fn: (deviceId: string, p: { fps: number; lossPermille?: number; jitterMs?: number; rttMs?: number }) => ScreenStatsContext
+  ): void {
+    this.statsContext = fn
+  }
 
   constructor(
     private control: ControlServer,
@@ -812,23 +829,31 @@ export class CastManager extends EventEmitter {
     const now = Date.now()
     if (now - this.lastStatsSent >= 2000) {
       this.lastStatsSent = now
-      this.control.sendToDevice(this.active.deviceId, {
-        t: 'screen.stats',
-        castId: this.active.castId,
-        width: p.width,
-        height: p.height,
+      const context = this.statsContext?.(this.active.deviceId, {
         fps: p.fps,
-        kbps,
-        ...(p.rttMs > 0 ? { rttMs: p.rttMs } : {}),
-        ...(recv
-          ? {
-              jitterMs: Math.round(recv.jitterMs * 10) / 10,
-              bufferMs: recv.delayMs,
-              lossPermille: recv.lossPermille,
-              nack: recv.nackSent
-            }
-          : {})
+        lossPermille: recv?.lossPermille,
+        jitterMs: recv ? recv.jitterMs : p.jitterMs,
+        rttMs: p.rttMs
       })
+      this.control.sendToDevice(
+        this.active.deviceId,
+        buildScreenStatsPayload({
+          castId: this.active.castId,
+          width: p.width,
+          height: p.height,
+          fps: p.fps,
+          kbps,
+          rttMs: p.rttMs,
+          decodeMs: p.decodeMs,
+          renderMs: p.renderMs,
+          jitterMs: recv ? recv.jitterMs : p.jitterMs,
+          bufferMs: recv?.delayMs,
+          lossPermille: recv?.lossPermille,
+          nack: recv?.nackSent,
+          fragRecv: recv?.fragsReceived,
+          context
+        })
+      )
       this.broadcast()
     }
   }

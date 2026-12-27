@@ -7,7 +7,7 @@
 
 | 项目 | 命令 | 期望结果 | 当前状态 |
 | ---- | ---- | ---- | ---- |
-| Windows 单元测试 | cd windows; npm test | 58 项通过（核心 29 + 连接码 9 + 质量 7 + 诊断 6 + SessionGuard 7） | 通过 |
+| Windows 单元测试 | cd windows; npm test | 61 项通过（核心 29 + 连接码 9 + 质量 7 + 诊断 6 + SessionGuard 7 + screen.stats/遥测 3） | 通过 |
 | Windows 类型检查 | cd windows; npm run typecheck | 主进程与渲染进程均无错误 | 通过 |
 | Windows 渲染烟雾测试 | cd windows; npm run test:renderer | 隐藏 Electron 窗口内 WebCodecs H.264 解码 + WebGL2 渲染通过，方向/颜色断言通过 | 通过（需要图形环境，无头用 xvfb-run） |
 | Windows 生产构建 | cd windows; npm run build | out/main、out/preload、out/renderer 生成成功 | 通过（0.3.0） |

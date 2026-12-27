@@ -132,7 +132,29 @@ public class FengliCodeComponent : ComponentBase
         {
             tip += $"\n权限：{BridgeVisuals.PermLabel(snapshot.PermSummary)}";
         }
+        if (snapshot.LastKick is { Code.Length: > 0 } kick && IsRecent(kick.At))
+        {
+            var who = string.IsNullOrEmpty(kick.DeviceNameMasked) ? string.Empty : $" {kick.DeviceNameMasked}";
+            tip += $"\n最近断开：{KickLabel(kick.Code)}{who}（{kick.Reason}）";
+        }
         return tip;
+    }
+
+    private static bool IsRecent(DateTimeOffset? at)
+    {
+        return at is { } t && DateTimeOffset.Now - t < TimeSpan.FromMinutes(10);
+    }
+
+    /// <summary>session.kick.code → 教师可读文案</summary>
+    private static string KickLabel(string code)
+    {
+        return code switch
+        {
+            "perm_revoked" => "临时授权已撤销",
+            "code_revoked" => "连接码已作废",
+            "security_violation" => "安全校验失败",
+            _ => "电脑已断开连接"
+        };
     }
 
     /// <summary>
@@ -155,6 +177,17 @@ public class FengliCodeComponent : ComponentBase
                 minutes = (int)Math.Ceiling(Math.Max(0, (expiresAt - DateTimeOffset.Now).TotalMinutes));
             }
             return minutes > 0 ? $"连接码 {shown} 剩余{minutes}分钟有效期" : $"连接码 {shown} 剩余不足1分钟";
+        }
+
+        if (snapshot.LastKick is { Code.Length: > 0 } kick && IsRecent(kick.At))
+        {
+            return kick.Code switch
+            {
+                "perm_revoked" => "连接码 授权已撤销 · 点击重新配对",
+                "code_revoked" => "连接码 已作废 · 点击生成新码",
+                "security_violation" => "连接码 安全校验失败 · 点击重试",
+                _ => $"连接码 已断开 · 点击生成新码"
+            };
         }
 
         var label = BridgeVisuals.CodeStateLabel(snapshot.CodeState);
