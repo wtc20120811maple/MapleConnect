@@ -33,7 +33,9 @@ class UdpCastTransport(
         val nacksReceived: Int,
         val resends: Int,
         val bytesSent: Long,
-        val packetsSent: Long
+        val packetsSent: Long,
+        val fragSent: Long = 0L,
+        val framesSent: Long = 0L
     )
 
     private val sendLock = Any()
@@ -46,6 +48,8 @@ class UdpCastTransport(
     private val resendCount = AtomicLong(0)
     private val nackReceivedCount = AtomicLong(0)
     private val reportReceivedCount = AtomicLong(0)
+    private val fragSentCount = AtomicLong(0)
+    private val framesSentCount = AtomicLong(0)
 
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var target: InetAddress? = null
@@ -83,7 +87,9 @@ class UdpCastTransport(
         nacksReceived = nackReceivedCount.get().toInt(),
         resends = resendCount.get().toInt(),
         bytesSent = bytesSent.get(),
-        packetsSent = packetsSent.get()
+        packetsSent = packetsSent.get(),
+        fragSent = fragSentCount.get(),
+        framesSent = framesSentCount.get()
     )
 
     /** 发送一帧 H.264 Annex-B 访问单元；返回本次发送的分片数。 */
@@ -118,6 +124,10 @@ class UdpCastTransport(
             )
             remember(seq, bytes)
             if (sendRaw(s, bytes)) sent += 1
+        }
+        if (sent > 0) {
+            fragSentCount.addAndGet(sent.toLong())
+            framesSentCount.incrementAndGet()
         }
         return sent
     }

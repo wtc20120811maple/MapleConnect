@@ -3,7 +3,6 @@ package tech.fengli.app
 import android.app.Application
 import android.util.Log
 import tech.fengli.app.session.AppSession
-import java.io.File
 
 class FengliApp : Application() {
     lateinit var session: AppSession
@@ -12,21 +11,26 @@ class FengliApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        installCrashLogger()
         Diag.init(this)
+        installCrashLogger()
         session = AppSession(this)
     }
 
-    /** 崩溃堆栈写入 Android/data/tech.fengli.app/files，便于反馈问题时定位 */
+    /**
+     * 崩溃摘要（协议 §6.5）：只把「时间 / 异常类型 / 线程」写入 crash-summary.txt（最多 5 条），
+     * 不写堆栈原文（可能包含用户路径）；完整堆栈只输出到 logcat。
+     */
     private fun installCrashLogger() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {
-                val dir = getExternalFilesDir(null) ?: filesDir
-                File(dir, "crash-${System.currentTimeMillis()}.txt")
-                    .writeText(Log.getStackTraceString(error))
+                Log.e("FengliCast", "崩溃: ${error.javaClass.name}", error)
             } catch (_: Throwable) {
             }
+            Diag.recordCrash(
+                threadName = thread?.name ?: "unknown",
+                type = error.javaClass.name
+            )
             previous?.uncaughtException(thread, error)
         }
     }

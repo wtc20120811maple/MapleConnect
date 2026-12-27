@@ -2,8 +2,10 @@ package tech.fengli.app.data
 
 import android.content.Context
 import android.os.Build
-import org.json.JSONArray
 import org.json.JSONObject
+import tech.fengli.app.net.Capabilities
+import tech.fengli.app.net.Capability
+import java.io.File
 
 data class TrustedPc(
     val deviceId: String,
@@ -12,11 +14,43 @@ data class TrustedPc(
     val lastHost: String,
     val lastPort: Int,
     val pairedAt: Long,
-    val lastSeenAt: Long
+    val lastSeenAt: Long,
+    /** 电脑授予本机的临时权限；旧记录缺失时按全权（legacy）处理 */
+    val perm: Set<Capability> = Capabilities.IMPLEMENTED.toSet(),
+    val permRequested: Set<Capability> = perm,
+    val grantId: String? = null,
+    val grantedAt: Long = 0L,
+    val grantSource: String = TrustedJson.SOURCE_LEGACY
 )
 
 class Prefs(context: Context) {
-    private val sp = context.getSharedPreferences("fengli", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val sp = appContext.getSharedPreferences("fengli", Context.MODE_PRIVATE)
+
+    init {
+        migrateIfNeeded()
+    }
+
+    /**
+     * 协议 §4.2：SharedPreferences 增加 `schemaVersion`。
+     * 从 v0 升级时尽力把旧 XML 备份到 `filesDir/backup/fengli-prefs-v0.xml`，再写入版本号；
+     * 迁移失败不阻塞启动（旧键仍可读）。
+     */
+    private fun migrateIfNeeded() {
+        if (sp.getInt("schemaVersion", 0) >= SCHEMA_VERSION) return
+        runCatching {
+            val source = File(appContext.applicationInfo.dataDir, "shared_prefs/fengli.xml")
+            if (source.isFile) {
+                val dir = File(appContext.filesDir, "backup").apply { mkdirs() }
+                source.copyTo(File(dir, "fengli-prefs-v0.xml"), overwrite = true)
+            }
+        }
+        sp.edit().putInt("schemaVersion", SCHEMA_VERSION).apply()
+    }
+
+    /** 存储结构版本（诊断包会带出，便于定位迁移问题） */
+    val schemaVersion: Int
+        get() = sp.getInt("schemaVersion", 0)
 
     var deviceName: String
         get() = sp.getString("deviceName", null) ?: "我的${Build.MODEL ?: "手机"}"
@@ -91,26 +125,7 @@ class Prefs(context: Context) {
         get() = sp.getString("lastDeviceId", null)
         set(value) = sp.edit().putString("lastDeviceId", value).apply()
 
-    fun listTrusted(): List<TrustedPc> {
-        val raw = sp.getString("trusted", null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                TrustedPc(
-                    deviceId = o.optString("deviceId"),
-                    name = o.optString("name"),
-                    publicKey = o.optString("publicKey"),
-                    lastHost = o.optString("lastHost"),
-                    lastPort = o.optInt("lastPort", 47651),
-                    pairedAt = o.optLong("pairedAt"),
-                    lastSeenAt = o.optLong("lastSeenAt")
-                )
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
+    fun listTrusted(): List<TrustedPc> = TrustedJson.parse(sp.getString("trusted", null))
 
     fun findTrusted(deviceId: String): TrustedPc? = listTrusted().firstOrNull { it.deviceId == deviceId }
 
@@ -124,37 +139,80 @@ class Prefs(context: Context) {
      */
     fun upsertTrusted(pc: TrustedPc): Boolean {
         val list = listTrusted().filter { it.deviceId != pc.deviceId } + pc
-        val arr = JSONArray()
-        list.forEach { p ->
-            arr.put(
-                JSONObject()
-                    .put("deviceId", p.deviceId)
-                    .put("name", p.name)
-                    .put("publicKey", p.publicKey)
-                    .put("lastHost", p.lastHost)
-                    .put("lastPort", p.lastPort)
-                    .put("pairedAt", p.pairedAt)
-                    .put("lastSeenAt", p.lastSeenAt)
-            )
-        }
-        return sp.edit().putString("trusted", arr.toString()).commit()
+        return sp.edit().putString("trusted", TrustedJson.encode(list)).commit()
     }
 
     fun removeTrusted(deviceId: String) {
         val list = listTrusted().filter { it.deviceId != deviceId }
-        val arr = JSONArray()
-        list.forEach { p ->
-            arr.put(
-                JSONObject()
-                    .put("deviceId", p.deviceId)
-                    .put("name", p.name)
-                    .put("publicKey", p.publicKey)
-                    .put("lastHost", p.lastHost)
-                    .put("lastPort", p.lastPort)
-                    .put("pairedAt", p.pairedAt)
-                    .put("lastSeenAt", p.lastSeenAt)
-            )
+        sp.edit().putString("trusted", TrustedJson.encode(list)).apply()
+    }
+
+    /* --------------------------- 本机安全（被控端授权） --------------------------- */
+
+    /** 允许电脑把画面投到本机（pc_to_phone），默认开启 */
+    var localAllowScreenCast: Boolean
+        get() = sp.getBoolean("localAllowScreenCast", true)
+        set(value) {
+            sp.edit().putBoolean("localAllowScreenCast", value).apply()
+            clearPeerGrants()
         }
-        sp.edit().putString("trusted", arr.toString()).apply()
+
+    /** 允许电脑远程操控本机（无障碍注入），默认开启 */
+    var localAllowRemoteInput: Boolean
+        get() = sp.getBoolean("localAllowRemoteInput", true)
+        set(value) {
+            sp.edit().putBoolean("localAllowRemoteInput", value).apply()
+            clearPeerGrants()
+        }
+
+    /** 允许电脑向本机发送文件，默认开启 */
+    var localAllowFileTransfer: Boolean
+        get() = sp.getBoolean("localAllowFileTransfer", true)
+        set(value) {
+            sp.edit().putBoolean("localAllowFileTransfer", value).apply()
+            clearPeerGrants()
+        }
+
+    /** 本机安全开关展开后的默认授予集合；remote.input 依赖 screen.cast */
+    fun localDefaultGrants(): Set<Capability> {
+        val set = LinkedHashSet<Capability>()
+        set.add(Capability.STATUS_VIEW)
+        if (localAllowScreenCast) set.add(Capability.SCREEN_CAST)
+        if (localAllowFileTransfer) set.add(Capability.FILE_TRANSFER)
+        if (localAllowRemoteInput && localAllowScreenCast) set.add(Capability.REMOTE_INPUT)
+        return set
+    }
+
+    /**
+     * 本机授予某台电脑的能力（§3.8 peerGrants[deviceId]）。
+     * 没有单独记录时回落到本机安全开关的默认集合。
+     */
+    fun peerGrants(deviceId: String): Set<Capability> {
+        val raw = sp.getString("peerGrants", null)
+        if (!raw.isNullOrBlank()) {
+            runCatching {
+                val obj = JSONObject(raw)
+                if (obj.has(deviceId)) {
+                    return Capability.parse(obj.optJSONArray(deviceId))
+                }
+            }
+        }
+        return localDefaultGrants()
+    }
+
+    fun setPeerGrants(deviceId: String, perms: Set<Capability>) {
+        val obj = runCatching {
+            JSONObject(sp.getString("peerGrants", null) ?: "{}")
+        }.getOrElse { JSONObject() }
+        obj.put(deviceId, Capabilities.toWire(perms))
+        sp.edit().putString("peerGrants", obj.toString()).apply()
+    }
+
+    fun clearPeerGrants() {
+        sp.edit().remove("peerGrants").apply()
+    }
+
+    companion object {
+        const val SCHEMA_VERSION = 1
     }
 }

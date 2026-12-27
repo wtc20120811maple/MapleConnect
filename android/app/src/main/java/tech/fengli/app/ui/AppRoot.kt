@@ -65,7 +65,12 @@ import tech.fengli.app.session.IncomingOfferUi
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppRoot(session: AppSession, onScanQr: () -> Unit) {
+fun AppRoot(
+    session: AppSession,
+    onScanQr: () -> Unit,
+    onExportDiag: () -> Unit = {},
+    onShareDiag: () -> Unit = {}
+) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val connection by session.connection.collectAsState()
     val incoming by session.incomingOffer.collectAsState()
@@ -126,7 +131,7 @@ fun AppRoot(session: AppSession, onScanQr: () -> Unit) {
                 0 -> ConnectScreen(session, onScanQr)
                 1 -> CastScreen(session)
                 2 -> TransferScreen(session)
-                else -> MeScreen(session)
+                else -> MeScreen(session, onExportDiag, onShareDiag)
             }
         }
     }
@@ -182,6 +187,14 @@ fun StatusPill(connection: ConnectionUi, modifier: Modifier = Modifier) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (connection.phase == ConnPhase.CONNECTED && connection.permLimited) {
+                Text(
+                    " · 受限",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    maxLines = 1
+                )
+            }
             if (connection.phase == ConnPhase.CONNECTED && connection.rttMs != null) {
                 Text(
                     " · ${connection.rttMs}ms",

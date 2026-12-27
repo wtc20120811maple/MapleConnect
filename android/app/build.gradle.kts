@@ -12,8 +12,8 @@ android {
         applicationId = "tech.fengli.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.2.1"
+        versionCode = 6
+        versionName = "0.3.0"
     }
 
     buildTypes {
@@ -62,6 +62,8 @@ dependencies {
     implementation("io.github.webrtc-sdk:android:125.6422.07")
 
     testImplementation("junit:junit:4.13.2")
+    // 单元测试需要真实的 org.json 实现（Android mockable jar 中的 org.json 会抛 "not mocked"）
+    testImplementation("org.json:json:20240303")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

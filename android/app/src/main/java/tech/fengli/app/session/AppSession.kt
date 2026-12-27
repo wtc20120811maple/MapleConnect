@@ -1,8 +1,11 @@
 package tech.fengli.app.session
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,20 +32,30 @@ import tech.fengli.app.cast.WebRtcEngine
 import tech.fengli.app.crypto.IdentityStore
 import tech.fengli.app.crypto.PeerTrustPolicy
 import tech.fengli.app.crypto.TrustedPeerStore
+import tech.fengli.app.data.AccessStore
 import tech.fengli.app.data.Prefs
+import tech.fengli.app.data.TrustedJson
 import tech.fengli.app.data.TrustedPc
+import tech.fengli.app.diag.DiagnosticsExporter
 import tech.fengli.app.input.FengliAccessibilityService
+import tech.fengli.app.net.Capabilities
+import tech.fengli.app.net.Capability
+import tech.fengli.app.net.ConnectionAttempt
 import tech.fengli.app.net.ControlClient
 import tech.fengli.app.net.DiscoveryService
+import tech.fengli.app.net.NetInfo
+import tech.fengli.app.net.PairFailReason
 import tech.fengli.app.net.PcSession
 import tech.fengli.app.net.Proto
 import tech.fengli.app.net.QrPair
+import tech.fengli.app.net.RESULT_SUCCESS
 import tech.fengli.app.net.TurnConfig
 import tech.fengli.app.net.TurnConfigValidator
 import tech.fengli.app.net.TurnValidation
 import tech.fengli.app.transfer.FileReceiver
 import tech.fengli.app.transfer.FileSafety
 import tech.fengli.app.transfer.FileSender
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 
@@ -55,12 +68,56 @@ data class AnnotStroke(
 
 class AppSession(private val app: Application) {
     companion object {
-        const val VERSION = "0.2.1"
+        const val VERSION = "0.3.0"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val identity = IdentityStore()
     val prefs = Prefs(app)
+
+    /* --------------------------- 连接码安全 / 质量 / 诊断 --------------------------- */
+
+    /** 连接记录（协议 §4.2）：损坏不影响配对；写入为原子替换 */
+    private val accessStore = AccessStore(File(app.filesDir, "access-records.json"))
+
+    /** Android 侧能力守卫：所有需要能力的入站/出站指令都先经过它 */
+    private val permGuard = PermGuard()
+
+    private val diagnostics by lazy { DiagnosticsExporter(app, this) }
+
+    private val reconnectCounts = HashMap<String, Int>()
+
+    @Volatile
+    private var lastPairReason: String? = null
+
+    @Volatile
+    private var attemptStartedAt = 0L
+
+    private var lastSenderStatsAt = 0L
+
+    private val _lastQuality = MutableStateFlow<QualityUi?>(null)
+    val lastQuality: StateFlow<QualityUi?> = _lastQuality.asStateFlow()
+
+    private val _attempts = MutableStateFlow(
+        runCatching { accessStore.load() }.getOrDefault(emptyList())
+    )
+    val attempts: StateFlow<List<ConnectionAttempt>> = _attempts.asStateFlow()
+
+    private val _permissions = MutableStateFlow<Set<Capability>>(Capabilities.IMPLEMENTED.toSet())
+    val permissions: StateFlow<Set<Capability>> = _permissions.asStateFlow()
+
+    private val _permLimited = MutableStateFlow(false)
+    val permLimited: StateFlow<Boolean> = _permLimited.asStateFlow()
+
+    private val _localAllowScreenCast = MutableStateFlow(prefs.localAllowScreenCast)
+    val localAllowScreenCast: StateFlow<Boolean> = _localAllowScreenCast.asStateFlow()
+    private val _localAllowRemoteInput = MutableStateFlow(prefs.localAllowRemoteInput)
+    val localAllowRemoteInput: StateFlow<Boolean> = _localAllowRemoteInput.asStateFlow()
+    private val _localAllowFileTransfer = MutableStateFlow(prefs.localAllowFileTransfer)
+    val localAllowFileTransfer: StateFlow<Boolean> = _localAllowFileTransfer.asStateFlow()
+
+    private val _logSizeBytes = MutableStateFlow(Diag.logSizeBytes())
+    val logSizeBytes: StateFlow<Long> = _logSizeBytes.asStateFlow()
 
     /**
      * [M1] 已配对电脑的持久绑定（deviceId + 公钥），存入与 Android Keystore 设备身份配套的
@@ -269,6 +326,8 @@ class AppSession(private val app: Application) {
 
     fun addLocalStroke(stroke: AnnotStroke) {
         _annotations.value = _annotations.value + stroke
+        // 批注属于 remote.input 能力（协议 §8.1），受限会话不下发指令
+        if (!allowedBySession(Capability.REMOTE_INPUT)) return
         // 批注指令必须携带当前会话 castId：电脑端分发中间层（SessionGuard）按 castId ↔ 发起方
         // deviceId 强绑定校验，缺失 castId 会被判为 missing_task_id 直接丢弃
         val cast = _cast.value
@@ -293,6 +352,7 @@ class AppSession(private val app: Application) {
 
     fun clearLocalAnnotations() {
         _annotations.value = emptyList()
+        if (!allowedBySession(Capability.REMOTE_INPUT)) return
         // 同 addLocalStroke：必须携带当前会话 castId，否则电脑端中间层按 missing_task_id 丢弃
         val cast = _cast.value
         val castId = cast.castId ?: return
@@ -346,14 +406,20 @@ class AppSession(private val app: Application) {
         { prefs.deviceName },
         VERSION,
         peerTrustStore,
+        { NetInfo.helloNet(app) },
         object : ControlClient.Listener {
             override fun onConnecting(host: String) {
+                attemptStartedAt = System.currentTimeMillis()
                 _connection.value = _connection.value.copy(
                     phase = ConnPhase.CONNECTING,
                     pcName = null,
                     pcIp = host,
                     error = null,
-                    rttMs = null
+                    rttMs = null,
+                    permissions = emptySet(),
+                    permLimited = false,
+                    permWarn = null,
+                    connectMs = null
                 )
             }
 
@@ -388,6 +454,57 @@ class AppSession(private val app: Application) {
                 prefs.lastHost = pc.host
                 prefs.lastPort = pc.port
                 prefs.lastDeviceId = pc.deviceId
+
+                // 电脑授予本机的权限（缺失 session.perm 的旧电脑 = 全权）；重连时以服务端最新下发为准
+                permGuard.reset(
+                    granted = pc.perm,
+                    requested = pc.permRequested,
+                    grantId = pc.grantId,
+                    codeId = pc.codeId,
+                    warn = pc.permWarn
+                )
+                _permissions.value = permGuard.granted
+                _permLimited.value = permGuard.limited
+                persistGrant(pc)
+
+                val reconnects = synchronized(reconnectCounts) {
+                    if (pc.trusted) {
+                        val next = (reconnectCounts[pc.deviceId] ?: 0) + 1
+                        reconnectCounts[pc.deviceId] = next
+                        next
+                    } else {
+                        reconnectCounts[pc.deviceId] = 0
+                        0
+                    }
+                }
+                lastPairReason = null
+                recordAttempt(
+                    ConnectionAttempt(
+                        auditId = UUID.randomUUID().toString().replace("-", ""),
+                        pcName = pc.name,
+                        host = pc.host,
+                        startedAt = System.currentTimeMillis(),
+                        finishedAt = System.currentTimeMillis(),
+                        result = RESULT_SUCCESS,
+                        connectMs = pc.connectMs,
+                        perms = pc.perm,
+                        permRequested = pc.permRequested,
+                        limited = permGuard.limited,
+                        reconnect = pc.trusted
+                    )
+                )
+                val net = NetInfo.snapshot(app)
+                _cast.value = CastUi(
+                    quality = QualityUi(
+                        controlRttMs = Metric.notMeasured(),
+                        connectMs = if (pc.connectMs > 0) Metric.of(pc.connectMs, "connect") else Metric.notMeasured(),
+                        reconnects = Metric.of(reconnects, "session"),
+                        phoneNetType = net.type
+                    )
+                )
+                if (permGuard.limited) {
+                    emitNotice("本次连接权限受限：${Capabilities.describe(permGuard.granted)}")
+                }
                 _trusted.value = prefs.listTrusted()
                 qrAutoCode.set(null)
                 _connection.value = ConnectionUi(
@@ -397,7 +514,11 @@ class AppSession(private val app: Application) {
                     trusted = true,
                     discovered = _connection.value.discovered,
                     lastHost = pc.host,
-                    lastPcName = pc.name
+                    lastPcName = pc.name,
+                    permissions = pc.perm,
+                    permLimited = permGuard.limited,
+                    permWarn = pc.permWarn,
+                    connectMs = pc.connectMs
                 )
                 control.send(JSONObject().put("t", "device.update").put("name", prefs.deviceName))
             }
@@ -412,8 +533,14 @@ class AppSession(private val app: Application) {
                 }
             }
 
-            override fun onPairError(message: String) {
+            override fun onPairError(message: String, reason: String?, detail: JSONObject?) {
                 qrAutoCode.set(null)
+                lastPairReason = reason ?: PairFailReason.UNKNOWN.wire
+                recordFailure(
+                    result = reason ?: PairFailReason.UNKNOWN.wire,
+                    failReason = reason,
+                    message = message
+                )
                 _connection.value = _connection.value.copy(
                     phase = ConnPhase.IDLE,
                     pcName = null,
@@ -426,6 +553,8 @@ class AppSession(private val app: Application) {
                 // ControlClient 已在握手阶段断开并记录告警；此处更新界面并提示用户
                 qrAutoCode.set(null)
                 Diag.warn("安全告警: 设备身份校验失败，连接已拒绝：$message")
+                lastPairReason = PairFailReason.IDENTITY.wire
+                recordFailure(PairFailReason.IDENTITY.wire, "trust_pinning", message)
                 _connection.value = _connection.value.copy(
                     phase = ConnPhase.IDLE,
                     pcName = null,
@@ -435,6 +564,7 @@ class AppSession(private val app: Application) {
             }
 
             override fun onConnectFailed(message: String) {
+                recordFailure(PairFailReason.NETWORK.wire, "connect", message)
                 _connection.value = _connection.value.copy(
                     phase = ConnPhase.IDLE,
                     pcName = null,
@@ -449,6 +579,27 @@ class AppSession(private val app: Application) {
 
             override fun onRtt(rttMs: Int) {
                 _connection.value = _connection.value.copy(rttMs = rttMs)
+            }
+
+            override fun onPermUpdate(msg: JSONObject) {
+                val changed = permGuard.applyUpdate(msg)
+                _permissions.value = permGuard.granted
+                _permLimited.value = permGuard.limited
+                _connection.value = _connection.value.copy(
+                    permissions = permGuard.granted,
+                    permLimited = permGuard.limited,
+                    permWarn = permGuard.warn
+                )
+                if (changed) {
+                    Diag.log("权限已更新：${Capabilities.describe(permGuard.granted)}")
+                    emitNotice(
+                        permGuard.warn ?: "本次连接权限已更新：${Capabilities.describe(permGuard.granted)}"
+                    )
+                    // 投屏能力被收回后立即结束本机投屏，避免继续使用已撤销的授权
+                    if (_cast.value.active && !permGuard.allows(Capability.SCREEN_CAST)) {
+                        stopCastInternal("投屏权限已被电脑撤销，投屏结束。", notifyPeer = true)
+                    }
+                }
             }
 
             override fun onMessage(msg: JSONObject) {
@@ -583,14 +734,112 @@ class AppSession(private val app: Application) {
         discovery.probe()
     }
 
+    /* ---------------------- 连接记录 / 权限 / 本机安全 ---------------------- */
+
+    private fun persistGrant(pc: PcSession) {
+        val existing = prefs.findTrusted(pc.deviceId) ?: return
+        val updated = existing.copy(
+            name = pc.name,
+            perm = pc.perm,
+            permRequested = pc.permRequested,
+            grantId = pc.grantId ?: existing.grantId,
+            grantedAt = if (pc.grantId != null && pc.grantId != existing.grantId) {
+                System.currentTimeMillis()
+            } else {
+                existing.grantedAt
+            },
+            grantSource = if (pc.trusted) existing.grantSource else TrustedJson.SOURCE_CODE
+        )
+        if (updated != existing) prefs.upsertTrusted(updated)
+    }
+
+    private fun recordAttempt(attempt: ConnectionAttempt) {
+        runCatching {
+            _attempts.value = accessStore.add(attempt)
+        }
+    }
+
+    private fun recordFailure(result: String, failReason: String?, message: String) {
+        val now = System.currentTimeMillis()
+        val started = if (attemptStartedAt > 0) attemptStartedAt else now
+        recordAttempt(
+            ConnectionAttempt(
+                auditId = UUID.randomUUID().toString().replace("-", ""),
+                pcName = _connection.value.pcName ?: _connection.value.lastPcName,
+                host = _connection.value.pcIp ?: _connection.value.lastHost,
+                startedAt = started,
+                finishedAt = now,
+                result = result,
+                failReason = failReason,
+                connectMs = (now - started).coerceAtLeast(0),
+                limited = false,
+                reconnect = false
+            )
+        )
+        attemptStartedAt = 0L
+        Diag.log("连接记录: result=$result detail=${failReason ?: ""} ${message.take(40)}")
+    }
+
+    fun reconnectCount(): Int {
+        val deviceId = control.pc?.deviceId ?: prefs.lastDeviceId ?: return 0
+        return synchronized(reconnectCounts) { reconnectCounts[deviceId] ?: 0 }
+    }
+
+    fun permGrantId(): String? = permGuard.grantId
+
+    fun permCodeId(): String? = permGuard.codeId
+
+    fun qualitySnapshot(): QualityUi =
+        if (_cast.value.active) _cast.value.quality else (_lastQuality.value ?: _cast.value.quality)
+
+    fun lastFailReason(): String? = lastPairReason
+
+    /** 本机安全开关：允许电脑把画面投到本机 */
+    fun setLocalAllowScreenCast(value: Boolean) {
+        prefs.localAllowScreenCast = value
+        _localAllowScreenCast.value = prefs.localAllowScreenCast
+    }
+
+    /** 本机安全开关：允许电脑远程操控本机（无障碍注入） */
+    fun setLocalAllowRemoteInput(value: Boolean) {
+        prefs.localAllowRemoteInput = value
+        _localAllowRemoteInput.value = prefs.localAllowRemoteInput
+    }
+
+    /** 本机安全开关：允许电脑向本机发送文件 */
+    fun setLocalAllowFileTransfer(value: Boolean) {
+        prefs.localAllowFileTransfer = value
+        _localAllowFileTransfer.value = prefs.localAllowFileTransfer
+    }
+
+    fun peerGrant(deviceId: String): Set<Capability> = prefs.peerGrants(deviceId)
+
+    /** 能力双重校验：电脑授予本机（session.perm）且本机安全策略允许 */
+    private fun allowedBySession(capability: Capability): Boolean = permGuard.allows(capability)
+
+    private fun allowedLocally(deviceId: String?, capability: Capability): Boolean {
+        if (deviceId == null) return false
+        return prefs.peerGrants(deviceId).contains(capability)
+    }
+
     private fun handleDisconnected(reason: String) {
         qrAutoCode.set(null)
+        val qualityBefore = _cast.value.quality
         sender.failAll("连接已断开，可重连后重试。")
         receiver.failAll("连接已断开，可重连后续传。")
         _incoming.value = null
         if (_cast.value.active) {
             stopCastInternal("连接已断开，投屏结束。", notifyPeer = false)
         }
+        val disconnect = DisconnectReason.fromMessage(reason)
+        _lastQuality.value = qualityBefore.copy(
+            disconnectReason = disconnect.label,
+            health = "unknown"
+        )
+        // 会话结束：能力集合复位，下一次连接由 onReady 重新装载
+        permGuard.resetToFull()
+        _permissions.value = emptySet()
+        _permLimited.value = false
         val normal = reason == "已断开连接"
         _connection.value = ConnectionUi(
             phase = ConnPhase.IDLE,
@@ -600,6 +849,7 @@ class AppSession(private val app: Application) {
             lastPcName = prefs.lastDeviceId?.let { prefs.findTrusted(it)?.name }
         )
         if (!normal) emitNotice(reason)
+        Diag.log("会话断开原因=${disconnect.wire}(${disconnect.label})")
     }
 
     /* ------------------------------ 文件传输 ------------------------------ */
@@ -621,6 +871,10 @@ class AppSession(private val app: Application) {
         val pc = control.pc
         if (pc == null || !control.isReady) {
             emitNotice("请先连接电脑。")
+            return
+        }
+        if (!allowedBySession(Capability.FILE_TRANSFER)) {
+            emitNotice("本次连接未授予文件传输权限，请在电脑端调整授权后重连。")
             return
         }
         if (uris.isEmpty()) return
@@ -682,6 +936,12 @@ class AppSession(private val app: Application) {
         val pc = control.pc ?: return
         val taskId = msg.optString("taskId")
         if (taskId.isEmpty()) return
+        // 被控端二次校验（§3.8）：本机必须授予该电脑 file.transfer，缺失即拒绝
+        if (!allowedLocally(pc.deviceId, Capability.FILE_TRANSFER)) {
+            Diag.warn("安全: 文件接收被本机权限策略拒绝 deviceId=${pc.deviceId} task=$taskId")
+            denyOffer(taskId, "perm_denied", "本机未授予文件接收权限。")
+            return
+        }
         val filesArr = msg.optJSONArray("files") ?: return
         val files = mutableListOf<OfferFile>()
         for (i in 0 until filesArr.length()) {
@@ -759,6 +1019,10 @@ class AppSession(private val app: Application) {
             emitNotice("请先连接电脑。")
             return
         }
+        if (!allowedBySession(Capability.SCREEN_CAST)) {
+            emitNotice("本次连接未授予投屏权限，请在电脑端调整授权后重连。")
+            return
+        }
         if (_cast.value.active) {
             emitNotice("已有投屏会话进行中。")
             return
@@ -783,8 +1047,18 @@ class AppSession(private val app: Application) {
     }
 
     fun startPcToPhoneCast() {
-        if (control.pc == null || !control.isReady) {
+        val pc = control.pc
+        if (pc == null || !control.isReady) {
             emitNotice("请先连接电脑。")
+            return
+        }
+        if (!allowedBySession(Capability.SCREEN_CAST)) {
+            emitNotice("本次连接未授予投屏权限，请在电脑端调整授权后重连。")
+            return
+        }
+        // 被控端二次校验：本机安全开关必须允许电脑投屏到本机
+        if (!allowedLocally(pc.deviceId, Capability.SCREEN_CAST)) {
+            emitNotice("本机已关闭「允许电脑投屏到本机」，请在「我的 → 本机安全」中开启。")
             return
         }
         if (_cast.value.active) {
@@ -926,6 +1200,41 @@ class AppSession(private val app: Application) {
                 override fun onStats(stats: CastSender.SenderStats) {
                     val current = _cast.value
                     if (!current.active || current.castId != castId) return
+                    val now = System.currentTimeMillis()
+                    val quality = current.quality
+                    val rtt = if (stats.rttMs > 0) Metric.of(stats.rttMs, "udp") else Metric.notMeasured()
+                    val loss = Metric.of(stats.lossPermille, "report", now)
+                    val jitter = Metric.of(stats.jitterMs, "report", now)
+                    val sent = Metric.of(stats.kbps, "udp", now)
+                    val fps = if (stats.fps >= 0) Metric.of(stats.fps, "encoder", now) else Metric.notMeasured()
+                    val encode = if (stats.encodeMs >= 0) Metric.of(stats.encodeMs, "encoder", now) else Metric.notMeasured()
+                    val diag = NetDiagnosis.classify(
+                        NetDiagnosis.Inputs(
+                            nowMs = now,
+                            lossPermille = stats.lossPermille,
+                            rttMs = stats.rttMs,
+                            jitterMs = stats.jitterMs,
+                            bufferMs = stats.bufferDelayMs,
+                            fps = stats.fps,
+                            targetFps = _castFps.value,
+                            virtualNic = quality.phoneNetType == "vpn",
+                            mediaFlowing = stats.fps > 0 || stats.kbps > 0
+                        )
+                    )
+                    val health = when {
+                        diag == DiagCode.HEALTHY && stats.fps <= 0 -> "unknown"
+                        diag == DiagCode.HEALTHY -> "good"
+                        diag == DiagCode.DEGRADED -> "degraded"
+                        else -> "bad"
+                    }
+                    val sample = QualitySample(
+                        t = now,
+                        rttMs = rtt.valueOrNull,
+                        lossPermille = loss.valueOrNull,
+                        kbps = sent.valueOrNull,
+                        fps = fps.valueOrNull
+                    )
+                    val history = (quality.history + sample).takeLast(QualityUi.MAX_HISTORY)
                     _cast.value = current.copy(
                         width = stats.width,
                         height = stats.height,
@@ -935,11 +1244,36 @@ class AppSession(private val app: Application) {
                         encoderName = stats.encoderName,
                         hardwareEncoder = stats.hardware,
                         targetKbps = stats.targetKbps,
+                        peakKbps = stats.peakKbps,
                         scalePercent = stats.scalePercent,
                         lossPermille = stats.lossPermille,
                         jitterMs = stats.jitterMs,
-                        bufferDelayMs = stats.bufferDelayMs
+                        bufferDelayMs = stats.bufferDelayMs,
+                        quality = quality.copy(
+                            mediaRttMs = rtt,
+                            jitterMs = jitter,
+                            lossPermille = loss,
+                            sentKbps = sent,
+                            targetKbps = Metric.of(stats.targetKbps, "abr", now),
+                            encodedFps = fps,
+                            encodeMs = encode,
+                            nacks = Metric.of(stats.nacksReceived, "udp", now),
+                            resends = Metric.of(stats.resends, "udp", now),
+                            fragSent = if (stats.fragSent >= 0) Metric.of(stats.fragSent, "udp", now) else Metric.notMeasured(),
+                            resolution = if (stats.width > 0) "${stats.width}×${stats.height}" else quality.resolution,
+                            history = history,
+                            health = health,
+                            diagCode = diag.wire,
+                            diagAdvice = diag.advice
+                        )
                     )
+                    maybeSendSenderStats(castId, stats, now)
+                }
+
+                override fun onAbrRestoreResult(changed: Boolean, message: String) {
+                    if (!changed) return
+                    Diag.log("手动恢复画质: $message")
+                    emitNotice(message)
                 }
 
                 override fun onQuality(message: String) {
@@ -950,6 +1284,47 @@ class AppSession(private val app: Application) {
         castSender = sender
         sender.start()
         _cast.value = _cast.value.copy(phase = "正在启动 H.264 编码器…")
+    }
+
+    /** 协议 §3.9：`sender.stats` 每 2s 上报一次发送端指标，电脑端只用于日志/质量面板 */
+    private fun maybeSendSenderStats(
+        castId: String,
+        stats: CastSender.SenderStats,
+        now: Long
+    ) {
+        if (now - lastSenderStatsAt < 2000L) return
+        if (!allowedBySession(Capability.SCREEN_CAST)) return
+        lastSenderStatsAt = now
+        val msg = JSONObject()
+            .put("t", "sender.stats")
+            .put("castId", castId)
+            .put("fps", stats.fps)
+            .put("kbps", stats.kbps)
+            .put("targetKbps", stats.targetKbps)
+            .put("scalePercent", stats.scalePercent)
+            .put("encoder", stats.encoderName)
+            .put("hardware", stats.hardware)
+            .put("fragSent", stats.fragSent)
+            .put("framesSent", stats.framesSent)
+        if (stats.encodeMs >= 0) msg.put("encodeMs", stats.encodeMs)
+        control.send(msg)
+    }
+
+    /**
+     * 手动恢复画质（协议 §5.4）：分辨率回到 100%（若系统允许）、码率回到峰值。
+     * Android 14+ 由 [CastSender] 保证只调码率、不重建 VirtualDisplay。
+     */
+    fun restoreQuality() {
+        val sender = castSender
+        if (sender == null) {
+            emitNotice("当前没有进行中的投屏。")
+            return
+        }
+        if (!allowedBySession(Capability.SCREEN_CAST)) {
+            emitNotice("本次连接未授予投屏权限。")
+            return
+        }
+        sender.restoreToPeak()
     }
 
     fun onProjectionFailed(message: String) {
@@ -1108,14 +1483,44 @@ class AppSession(private val app: Application) {
         val cast = _cast.value
         if (!cast.active || msg.optString("castId") != cast.castId) return
         // 手机→电脑：发送端本地统计（CastSender.onStats）更及时且包含 RTT/丢包/抖动，
-        // 接收端 screen.stats 仅写入 Windows 日志，不再回写手机 UI，避免两个数据源互相覆盖。
-        if (cast.dir == CastDirection.PHONE_TO_PC) return
+        // 接收端 screen.stats 不覆盖本地数值，只合并网络类型/诊断码等可选字段（协议 §3.9）。
+        if (cast.dir == CastDirection.PHONE_TO_PC) {
+            val netType = msg.optString("netType").takeIf { it.isNotEmpty() }
+            val diagCode = msg.optString("diagCode").takeIf { it.isNotEmpty() }
+            if (netType != null || diagCode != null) {
+                _cast.value = cast.copy(
+                    quality = cast.quality.copy(
+                        pcNetType = netType ?: cast.quality.pcNetType,
+                        diagCode = diagCode ?: cast.quality.diagCode
+                    )
+                )
+            }
+            return
+        }
+        val extraConnectMs = msg.optDouble("connectMs", -1.0)
+        val extraReconnects = msg.optInt("reconnects", -1)
+        val extraFragRecv = msg.optLong("fragRecv", -1L)
         _cast.value = cast.copy(
             width = msg.optInt("width", cast.width),
             height = msg.optInt("height", cast.height),
             fps = msg.optInt("fps", cast.fps),
             kbps = msg.optInt("kbps", cast.kbps),
-            rttMs = msg.optInt("rttMs", cast.rttMs)
+            rttMs = msg.optInt("rttMs", cast.rttMs),
+            quality = cast.quality.copy(
+                decodedFps = Metric.of(msg.optInt("fps", cast.fps), "screen.stats"),
+                decodeMs = msg.optDouble("decodeMs", -1.0).let {
+                    if (it >= 0) Metric.of(it, "screen.stats") else Metric.notMeasured()
+                },
+                renderMs = msg.optDouble("renderMs", -1.0).let {
+                    if (it >= 0) Metric.of(it, "screen.stats") else Metric.notMeasured()
+                },
+                fragRecv = if (extraFragRecv >= 0) Metric.of(extraFragRecv, "screen.stats") else Metric.notMeasured(),
+                connectMs = if (extraConnectMs >= 0) Metric.of(extraConnectMs, "screen.stats") else cast.quality.connectMs,
+                reconnects = if (extraReconnects >= 0) Metric.of(extraReconnects, "screen.stats") else cast.quality.reconnects,
+                subnet = msg.optString("subnet").takeIf { it.isNotEmpty() } ?: cast.quality.subnet,
+                pcNetType = msg.optString("netType").takeIf { it.isNotEmpty() } ?: cast.quality.pcNetType,
+                diagCode = msg.optString("diagCode").takeIf { it.isNotEmpty() } ?: cast.quality.diagCode
+            )
         )
     }
 
@@ -1171,6 +1576,9 @@ class AppSession(private val app: Application) {
         if (cast.dir == CastDirection.PHONE_TO_PC) {
             ScreenCastService.stop(app)
         }
+        val disconnect = DisconnectReason.fromMessage(message)
+        _lastQuality.value = _cast.value.quality.copy(disconnectReason = disconnect.label)
+        lastSenderStatsAt = 0L
         _cast.value = CastUi()
         if (message != null) emitNotice(message)
     }
@@ -1207,15 +1615,34 @@ class AppSession(private val app: Application) {
             "rtc.ice" -> handleRtcIce(msg)
             "input.event" -> handleInputEvent(msg)
             "annotate.stroke", "annotate.clear" -> handleAnnotation(msg)
+            // 电脑端「恢复画质」入口（协议 §5.4）：与手机本地按钮执行同一逻辑
+            "cast.abr_restore" -> handleAbrRestore(msg)
             "session.kick" -> control.disconnect(msg.optString("reason", "电脑已断开连接"))
             else -> {}
         }
+    }
+
+    private fun handleAbrRestore(msg: JSONObject) {
+        val cast = _cast.value
+        if (!cast.active || msg.optString("castId") != cast.castId) return
+        if (!allowedBySession(Capability.SCREEN_CAST)) return
+        restoreQuality()
     }
 
     /** 电脑端操控手机：注入点击/滑动/系统键（需无障碍服务） */
     private fun handleInputEvent(msg: JSONObject) {
         val cast = _cast.value
         if (!cast.active || cast.dir != CastDirection.PHONE_TO_PC) return
+        val pc = control.pc ?: return
+        // 被控端二次校验（§3.8）：① 本机安全开关允许远控；② 本机授予该电脑 remote.input；
+        // ③ 无障碍服务在线。任一不满足即丢弃，不回执错误细节（避免向对端泄露本机策略）。
+        if (!prefs.localAllowRemoteInput || !allowedLocally(pc.deviceId, Capability.REMOTE_INPUT)) {
+            Diag.warn(
+                "安全: 已丢弃 input.event，本机未授权远控 deviceId=${pc.deviceId} " +
+                    "localAllow=${prefs.localAllowRemoteInput}"
+            )
+            return
+        }
         val svc = FengliAccessibilityService.instance
         if (svc == null) {
             emitNotice("电脑正在尝试操控手机，请在系统设置中开启「枫连」无障碍服务。")
@@ -1247,6 +1674,7 @@ class AppSession(private val app: Application) {
     fun sendRemoteTap(nx: Float, ny: Float) {
         val cast = _cast.value
         if (!cast.active || cast.dir != CastDirection.PC_TO_PHONE) return
+        if (!allowedBySession(Capability.REMOTE_INPUT)) return
         // 输入注入属强绑定指令，必须携带当前会话 castId，否则电脑端中间层按 missing_task_id 丢弃
         val castId = cast.castId ?: return
         control.send(
@@ -1258,6 +1686,7 @@ class AppSession(private val app: Application) {
     fun sendRemoteSwipe(nx1: Float, ny1: Float, nx2: Float, ny2: Float, durationMs: Long) {
         val cast = _cast.value
         if (!cast.active || cast.dir != CastDirection.PC_TO_PHONE) return
+        if (!allowedBySession(Capability.REMOTE_INPUT)) return
         val castId = cast.castId ?: return
         control.send(
             JSONObject().put("t", "input.event").put("castId", castId).put("kind", "swipe")
@@ -1270,12 +1699,77 @@ class AppSession(private val app: Application) {
     fun sendRemoteScroll(nx: Float, ny: Float, dy: Float) {
         val cast = _cast.value
         if (!cast.active || cast.dir != CastDirection.PC_TO_PHONE) return
+        if (!allowedBySession(Capability.REMOTE_INPUT)) return
         val castId = cast.castId ?: return
         control.send(
             JSONObject().put("t", "input.event").put("castId", castId).put("kind", "scroll")
                 .put("x", nx.toDouble()).put("y", ny.toDouble()).put("dy", dy.toDouble())
         )
     }
+
+    /* ------------------------------ 诊断包（协议 §6.4） ------------------------------ */
+
+    fun suggestDiagFileName(): String = diagnostics.suggestFileName()
+
+    /** 导出到 SAF 目标（用户选择位置），IO 线程生成并回读校验 */
+    fun exportDiagnostics(uri: Uri) {
+        scope.launch {
+            emitNotice("正在生成诊断包…")
+            val result = withContext(Dispatchers.IO) {
+                runCatching { diagnostics.exportTo(uri) }
+            }
+            _logSizeBytes.value = Diag.logSizeBytes()
+            result.fold(
+                onSuccess = { emitNotice("诊断包已导出（${it.length() / 1024} KB）。") },
+                onFailure = { emitNotice("诊断包导出失败：${it.message ?: "未知错误"}") }
+            )
+        }
+    }
+
+    /** 生成诊断包并通过 FileProvider 分享（只暴露 filesDir/diag） */
+    fun shareDiagnostics(onReady: (Uri) -> Unit, onError: (String) -> Unit) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = diagnostics.exportToLocalFile()
+                    FileProvider.getUriForFile(
+                        app,
+                        "${app.packageName}.fileprovider",
+                        file
+                    )
+                }
+            }
+            _logSizeBytes.value = Diag.logSizeBytes()
+            result.fold(
+                onSuccess = { uri -> onReady(uri) },
+                onFailure = { onError(it.message ?: "生成诊断包失败") }
+            )
+        }
+    }
+
+    /** 只复制摘要文本（≤8 KB），不复制包内容 */
+    fun copyDiagnosticsSummary() {
+        runCatching {
+            val text = diagnostics.summary()
+            val cm = app.getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("枫连诊断摘要", text))
+            emitNotice("诊断摘要已复制到剪贴板。")
+        }.onFailure {
+            emitNotice("复制诊断摘要失败：${it.message ?: "未知错误"}")
+        }
+    }
+
+    fun refreshLogSize() {
+        _logSizeBytes.value = Diag.logSizeBytes()
+    }
+
+    fun clearAccessRecords() {
+        accessStore.clear()
+        _attempts.value = emptyList()
+        emitNotice("连接记录已清空。")
+    }
+
+    fun accessRecordSizeBytes(): Long = accessStore.sizeBytes()
 
     private fun emitNotice(text: String) {
         if (text.isBlank()) return

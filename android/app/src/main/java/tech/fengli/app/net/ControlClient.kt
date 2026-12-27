@@ -5,6 +5,8 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import android.os.Build
+import org.json.JSONArray
 import org.json.JSONObject
 import tech.fengli.app.Diag
 import tech.fengli.app.crypto.FengliCrypto
@@ -29,7 +31,18 @@ data class PcSession(
     val sessionId: String,
     val sessionKey: ByteArray,
     val dataPort: Int,
-    val trusted: Boolean
+    val trusted: Boolean,
+    /** 电脑声明的能力（caps 协商），旧电脑为空 */
+    val hostCaps: Set<String> = emptySet(),
+    /** 本次会话授予本机的权限；缺失 session.perm 的旧电脑按 IMPLEMENTED 全权 */
+    val perm: Set<Capability> = Capabilities.IMPLEMENTED.toSet(),
+    val permRequested: Set<Capability> = perm,
+    val grantId: String? = null,
+    val codeId: String? = null,
+    /** 电脑下发的权限提示（session.warn.message） */
+    val permWarn: String? = null,
+    /** 连接耗时：connect() → session ready（毫秒） */
+    val connectMs: Long = 0L
 )
 
 class ControlClient(
@@ -38,19 +51,23 @@ class ControlClient(
     private val version: String,
     /** 已配对电脑的公钥绑定存储：重连只读，新配对才允许写入 */
     private val trustStore: TrustedPeerStore,
+    /** hello 自报网络信息（协议 §3.9）；失败返回 null */
+    private val selfNet: () -> org.json.JSONObject? = { null },
     private val listener: Listener
 ) {
     interface Listener {
         fun onConnecting(host: String)
         fun onReady(pc: PcSession)
         fun onNeedCode(challenge: String)
-        fun onPairError(message: String)
+        fun onPairError(message: String, reason: String? = null, detail: org.json.JSONObject? = null)
         /** 握手公钥信任校验失败（无绑定记录、公钥不一致或非请求配对），已断开连接 */
         fun onTrustRejected(message: String, expectedPublicKey: String?, actualPublicKey: String)
         fun onConnectFailed(message: String)
         fun onDisconnected(reason: String)
         fun onRtt(rttMs: Int)
         fun onMessage(msg: JSONObject)
+        /** 电脑通过 perm.update 调整了本次会话权限（协议 §3.9） */
+        fun onPermUpdate(msg: JSONObject) {}
     }
 
     private val http = OkHttpClient.Builder()
@@ -73,6 +90,8 @@ class ControlClient(
     @Volatile private var generation = 0
     /** 是否已真正发出 pair.request。只有发出后收到的 pair.result 才属于新配对流程 */
     @Volatile private var pairRequestSent = false
+    /** 连接耗时打点（协议 §5.1「连接耗时」） */
+    @Volatile private var connectStartedAt = 0L
     private val finished = AtomicBoolean(false)
     @Volatile private var suppressFailure = false
     private var pingThread: Thread? = null
@@ -99,6 +118,7 @@ class ControlClient(
         pairRequestSent = false
         pendingHost = host
         pendingPort = port
+        connectStartedAt = System.currentTimeMillis()
         lastInbound = System.currentTimeMillis()
         listener.onConnecting(host)
         eph = FengliCrypto.generateEphemeral()
@@ -142,6 +162,16 @@ class ControlClient(
         val ephLocal = eph ?: return
         val ts = System.currentTimeMillis()
         val sig = identity.sign("fengli-hello|${identity.deviceId}|${ephLocal.publicB64}|$ts")
+        // 协议 §3.9：新增可选字段 caps / client / net，旧电脑只取白名单字段，忽略未知字段
+        val caps = JSONArray()
+            .put("code-meta-v1")
+            .put("perm-v1")
+            .put("quality-v1")
+            .put("diag-v1")
+        val client = JSONObject()
+            .put("os", "Android ${Build.VERSION.RELEASE}")
+            .put("model", Build.MODEL ?: "Android")
+            .put("appVersion", version)
         val hello = JSONObject()
             .put("t", "hello")
             .put("proto", 1)
@@ -153,6 +183,10 @@ class ControlClient(
             .put("dataPort", Proto.ANDROID_DATA_PORT)
             .put("ts", ts)
             .put("sig", sig)
+            .put("caps", caps)
+            .put("client", client)
+        // net 为自报字段，仅用于电脑端 UI 提示；失败时不发
+        runCatching { selfNet() }.getOrNull()?.let { hello.put("net", it) }
         socket.send(hello.toString())
     }
 
@@ -194,13 +228,28 @@ class ControlClient(
                     // [M1] pair.result.ok = 新配对流程：仅接受确实发出过 pair.request 的结果
                     if (msg.optBoolean("ok")) completeSession(socket, msg, flow = TrustFlow.NEW_PAIRING)
                     else {
-                        listener.onPairError(msg.optString("message", "配对失败，请重试。"))
+                        val reason = msg.optString("reason").takeIf { it.isNotEmpty() }
+                        val detail = msg.optJSONObject("detail")
+                        val message = PairFailReason.describe(
+                            reason,
+                            detail,
+                            msg.optString("message", "配对失败，请重试。")
+                        )
+                        Diag.log("配对失败 reason=${reason ?: "n/a"}")
+                        listener.onPairError(message, reason, detail)
                         suppressFailure = true
                         closeInternal("配对失败")
                     }
                 }
                 "reject", "error" -> {
-                    listener.onPairError(msg.optString("message", "连接被拒绝。"))
+                    val reason = msg.optString("reason").takeIf { it.isNotEmpty() }
+                    val detail = msg.optJSONObject("detail")
+                    val message = PairFailReason.describe(
+                        reason,
+                        detail,
+                        msg.optString("message", "连接被拒绝。")
+                    )
+                    listener.onPairError(message, reason, detail)
                     suppressFailure = true
                     closeInternal("连接被拒绝")
                 }
@@ -226,6 +275,10 @@ class ControlClient(
             "pong" -> {
                 val sentAt = msg.optLong("now", 0)
                 if (sentAt > 0) listener.onRtt((System.currentTimeMillis() - sentAt).toInt().coerceAtLeast(0))
+            }
+            "perm.update" -> {
+                // 电脑是权限唯一裁决者：只接受它下发的能力集合
+                listener.onPermUpdate(msg)
             }
             else -> listener.onMessage(msg)
         }
@@ -341,6 +394,30 @@ class ControlClient(
         inSeq = -1
         outSeq = 0
         ready = true
+
+        // 协议 §3.9：hostCaps / session.perm / session.warn 全部为可选字段。
+        // 缺失 session.perm（旧电脑）时按 IMPLEMENTED 全权处理，不回退为全禁。
+        val hostCaps = HashSet<String>()
+        msg.optJSONArray("hostCaps")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val cap = arr.optString(i)
+                if (cap.isNotEmpty()) hostCaps.add(cap)
+            }
+        }
+        val sessionObj = msg.optJSONObject("session")
+        val permArray = sessionObj?.optJSONArray("perm")
+        val perm = if (permArray == null) Capabilities.IMPLEMENTED.toSet() else Capability.parse(permArray)
+        val requestedArray = sessionObj?.optJSONArray("permRequested")
+        val requested = if (requestedArray == null) perm else Capability.parse(requestedArray)
+        val grantId = sessionObj?.optString("grantId")?.takeIf { it.isNotEmpty() }
+        val codeId = sessionObj?.optString("codeId")?.takeIf { it.isNotEmpty() }
+        val warn = msg.optJSONObject("warn")?.optString("message")?.takeIf { it.isNotEmpty() }
+        val connectMs = if (connectStartedAt > 0) {
+            (System.currentTimeMillis() - connectStartedAt).coerceAtLeast(0)
+        } else {
+            0L
+        }
+
         val sess = PcSession(
             host = pendingHost,
             port = pendingPort,
@@ -351,7 +428,14 @@ class ControlClient(
             sessionKey = key,
             dataPort = msg.optInt("dataPort", 47653),
             // true = 命中已有绑定并重连；false = 本次通过 6 位连接码新配对
-            trusted = flow == TrustFlow.RECONNECT
+            trusted = flow == TrustFlow.RECONNECT,
+            hostCaps = hostCaps,
+            perm = perm,
+            permRequested = requested,
+            grantId = grantId,
+            codeId = codeId,
+            permWarn = warn,
+            connectMs = connectMs
         )
         pc = sess
         listener.onReady(sess)

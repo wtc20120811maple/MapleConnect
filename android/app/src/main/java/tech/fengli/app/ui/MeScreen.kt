@@ -52,13 +52,22 @@ import tech.fengli.app.net.TurnValidation
 import tech.fengli.app.session.AppSession
 
 @Composable
-fun MeScreen(session: AppSession) {
+fun MeScreen(
+    session: AppSession,
+    onExportDiag: () -> Unit = {},
+    onShareDiag: () -> Unit = {}
+) {
     val deviceName by session.deviceName.collectAsState()
     val autoAccept by session.autoAcceptFiles.collectAsState()
     val turnConfig by session.turnConfig.collectAsState()
     val trusted by session.trustedPcs.collectAsState()
     val classMode by session.classMode.collectAsState()
     val classUser by session.classUser.collectAsState()
+    val allowScreenCast by session.localAllowScreenCast.collectAsState()
+    val allowRemoteInput by session.localAllowRemoteInput.collectAsState()
+    val allowFileTransfer by session.localAllowFileTransfer.collectAsState()
+    val attempts by session.attempts.collectAsState()
+    val logSize by session.logSizeBytes.collectAsState()
     var showRename by rememberSaveable { mutableStateOf(false) }
 
     Column(
@@ -88,6 +97,15 @@ fun MeScreen(session: AppSession) {
             onAutoAcceptChange = { session.setAutoAcceptFiles(it) }
         )
 
+        LocalSecurityCard(
+            allowScreenCast = allowScreenCast,
+            allowRemoteInput = allowRemoteInput,
+            allowFileTransfer = allowFileTransfer,
+            onScreenCast = { session.setLocalAllowScreenCast(it) },
+            onRemoteInput = { session.setLocalAllowRemoteInput(it) },
+            onFileTransfer = { session.setLocalAllowFileTransfer(it) }
+        )
+
         TurnRelayCard(
             current = turnConfig,
             onSave = { url, username, credential ->
@@ -98,6 +116,16 @@ fun MeScreen(session: AppSession) {
         TrustedPcsSection(
             trusted = trusted,
             onForget = { session.forgetPc(it) }
+        )
+
+        DiagnosticsCard(
+            logSize = logSize,
+            recordCount = attempts.size,
+            onExport = onExportDiag,
+            onShare = onShareDiag,
+            onCopySummary = { session.copyDiagnosticsSummary() },
+            onClearRecords = { session.clearAccessRecords() },
+            onRefreshLogSize = { session.refreshLogSize() }
         )
 
         Surface(
@@ -421,6 +449,130 @@ private fun TrustedPcsSection(trusted: List<TrustedPc>, onForget: (String) -> Un
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalSecurityCard(
+    allowScreenCast: Boolean,
+    allowRemoteInput: Boolean,
+    allowFileTransfer: Boolean,
+    onScreenCast: (Boolean) -> Unit,
+    onRemoteInput: (Boolean) -> Unit,
+    onFileTransfer: (Boolean) -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+    ) {
+        Column(Modifier.padding(vertical = 8.dp)) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Text(
+                    "本机安全",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "这是被控端的独立开关：与电脑端连接码权限是双重校验，任一方拒绝即拒绝。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            SecurityRow(
+                title = "允许电脑投屏到本机",
+                subtitle = "电脑 → 手机（实验性）需要该授权",
+                checked = allowScreenCast,
+                onChange = onScreenCast
+            )
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+            SecurityRow(
+                title = "允许电脑远程操控本机",
+                subtitle = "点击/滑动注入，依赖无障碍服务",
+                checked = allowRemoteInput,
+                onChange = onRemoteInput
+            )
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+            SecurityRow(
+                title = "允许电脑向本机发送文件",
+                subtitle = "关闭后所有 file.offer 都会被拒绝",
+                checked = allowFileTransfer,
+                onChange = onFileTransfer
+            )
+        }
+    }
+}
+
+@Composable
+private fun SecurityRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun DiagnosticsCard(
+    logSize: Long,
+    recordCount: Int,
+    onExport: () -> Unit,
+    onShare: () -> Unit,
+    onCopySummary: () -> Unit,
+    onClearRecords: () -> Unit,
+    onRefreshLogSize: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+    ) {
+        Column(
+            Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                "诊断与日志",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                "诊断包含版本、系统、网络（IP 掩码）、配对记录（无连接码）、会话、质量与日志 tail；" +
+                    "不含私钥、会话密钥、token、剪贴板与文件内容。默认只保存在本机。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                "投屏日志 ${formatBytes(logSize)}（自动轮转 2 MB × 3） · 连接记录 $recordCount 条",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = {
+                    onRefreshLogSize()
+                    onExport()
+                }) { Text("导出诊断包") }
+                TextButton(onClick = onShare) { Text("分享") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onCopySummary) { Text("复制摘要") }
+                TextButton(onClick = onClearRecords) { Text("清空连接记录") }
             }
         }
     }

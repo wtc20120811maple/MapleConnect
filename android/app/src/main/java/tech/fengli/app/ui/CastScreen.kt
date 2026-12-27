@@ -2,6 +2,7 @@ package tech.fengli.app.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -52,6 +53,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,11 +85,15 @@ import android.content.Intent
 import android.provider.Settings
 import org.webrtc.EglBase
 import org.webrtc.SurfaceViewRenderer
+import tech.fengli.app.net.NetInfo
 import tech.fengli.app.session.AnnotStroke
 import tech.fengli.app.session.AppSession
 import tech.fengli.app.session.CastDirection
 import tech.fengli.app.session.CastUi
 import tech.fengli.app.session.ConnPhase
+import tech.fengli.app.session.DiagCode
+import tech.fengli.app.session.Metric
+import tech.fengli.app.session.QualityUi
 
 @Composable
 fun CastScreen(session: AppSession) {
@@ -148,7 +154,18 @@ fun CastScreen(session: AppSession) {
 
         if (cast.active) {
             ActiveCastCard(session, cast)
+            if (cast.dir == CastDirection.PHONE_TO_PC) {
+                Spacer(Modifier.height(12.dp))
+                QualityPanelCard(session, cast)
+            }
         } else {
+            val lastQuality by session.lastQuality.collectAsState()
+            lastQuality?.let { last ->
+                if (!last.diagCode.isNullOrEmpty()) {
+                    LastQualityCard(last)
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
             CastOptionCard(
                 icon = Icons.Outlined.ScreenShare,
                 title = "手机投屏到电脑",
@@ -366,6 +383,38 @@ private fun ActiveCastCard(session: AppSession, cast: CastUi) {
                         }
                     )
                 }
+            }
+
+            val bitrateMode by session.castBitrateMode.collectAsState()
+            if (cast.dir == CastDirection.PHONE_TO_PC && bitrateMode == "auto" && cast.abrDegraded) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "已自动降档（分辨率 ${cast.scalePercent}%" +
+                                (if (cast.peakKbps > 0) " / 码率 ${cast.targetKbps}kbps" else "") + "）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { session.restoreQuality() }) { Text("恢复") }
+                    }
+                }
+            } else if (cast.dir == CastDirection.PHONE_TO_PC && bitrateMode == "manual") {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "手动码率模式：ABR 不自动降档",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             if (cast.dir == CastDirection.PHONE_TO_PC) {
@@ -934,6 +983,258 @@ private fun RemoteVideo(session: AppSession, cast: CastUi) {
                 runCatching { renderer.release() }
             }
             rendererEgl?.let { runCatching { it.release() } }
+        }
+    }
+}
+
+/* ------------------------------ 连接质量面板（协议 §5 / §7.3） ------------------------------ */
+
+@Composable
+private fun QualityPanelCard(session: AppSession, cast: CastUi) {
+    var expanded by rememberSaveable { mutableStateOf(true) }
+    val connection by session.connection.collectAsState()
+    val quality = cast.quality
+    val controlRtt = connection.rttMs?.let { Metric.of(it, "control.ping") } ?: Metric.notMeasured()
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "连接质量",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    when (quality.health) {
+                        "good" -> "良好"
+                        "degraded" -> "较差"
+                        "bad" -> "异常"
+                        else -> "采集中"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when (quality.health) {
+                        "good" -> MaterialTheme.colorScheme.primary
+                        "degraded" -> MaterialTheme.colorScheme.tertiary
+                        "bad" -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (expanded) "收起" else "展开",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            DiagnosisBlock(quality)
+
+            if (expanded) {
+                Spacer(Modifier.height(8.dp))
+                Sparkline(quality.history)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "趋势：最近 ${quality.history.size} 个采样（约 1s/点，最多 2 分钟）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                QualityMetricRow("延迟（控制面）", controlRtt, "ms")
+                QualityMetricRow("延迟（媒体面）", quality.mediaRttMs, "ms")
+                QualityMetricRow("抖动", quality.jitterMs, "ms")
+                QualityMetricRow("丢包", quality.lossPermille, "‰")
+                QualityMetricRow("发送码率", quality.sentKbps, " kbps")
+                QualityMetricRow("目标码率", quality.targetKbps, " kbps")
+                QualityMetricRow("可用带宽", quality.capacityKbps, " kbps")
+                QualityMetricRow("帧率（编码）", quality.encodedFps, " fps")
+                QualityMetricRow("编码耗时", quality.encodeMs, " ms", digits = 1)
+                QualityMetricRow("解码耗时", quality.decodeMs, " ms", digits = 1)
+                QualityMetricRow("渲染耗时", quality.renderMs, " ms", digits = 1)
+                QualityMetricRow("UDP 重传", quality.resends, " 次")
+                QualityMetricRow("NACK 请求", quality.nacks, " 次")
+                QualityMetricRow("已发送分片", quality.fragSent, " 片")
+                QualityMetricRow("连接耗时", quality.connectMs, " ms")
+                QualityMetricRow("重连次数", quality.reconnects, " 次")
+                QualityTextRow("分辨率", quality.resolution ?: "不可用")
+                QualityTextRow("本机网络", NetInfo.label(quality.phoneNetType))
+                QualityTextRow(
+                    "电脑网络",
+                    quality.pcNetType?.let { NetInfo.label(it) } ?: "不可用（电脑未上报）"
+                )
+                quality.subnet?.let { QualityTextRow("电脑网段", it) }
+                QualityTextRow("断开原因", quality.disconnectReason ?: "会话进行中")
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosisBlock(quality: QualityUi) {
+    val code = quality.diagCode?.let { DiagCode.fromWire(it) } ?: return
+    if (code == DiagCode.HEALTHY) return
+    val container = when (code) {
+        DiagCode.DEGRADED -> MaterialTheme.colorScheme.tertiaryContainer
+        else -> MaterialTheme.colorScheme.errorContainer
+    }
+    val content = when (code) {
+        DiagCode.DEGRADED -> MaterialTheme.colorScheme.onTertiaryContainer
+        else -> MaterialTheme.colorScheme.onErrorContainer
+    }
+    Spacer(Modifier.height(8.dp))
+    Surface(shape = RoundedCornerShape(12.dp), color = container) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Text(
+                "网络诊断：${code.title}",
+                style = MaterialTheme.typography.labelLarge,
+                color = content,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                quality.diagAdvice ?: code.advice,
+                style = MaterialTheme.typography.bodySmall,
+                color = content
+            )
+        }
+    }
+}
+
+@Composable
+private fun QualityMetricRow(
+    label: String,
+    metric: Metric,
+    unit: String,
+    digits: Int = 0
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f)
+        )
+        if (metric is Metric.Unavailable) {
+            Text(
+                metricText(metric),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                "(${metricTooltip(metric)})",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+            )
+        } else {
+            Text(
+                metricText(metric, unit, digits),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+}
+
+@Composable
+private fun QualityTextRow(label: String, value: String) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f)
+        )
+        Text(value, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+/** 极简 sparkline：RTT（主色）与丢包（错误色）两条折线，不引入图表库 */
+@Composable
+private fun Sparkline(history: List<tech.fengli.app.session.QualitySample>) {
+    val primary = MaterialTheme.colorScheme.primary
+    val error = MaterialTheme.colorScheme.error
+    Canvas(
+        Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+    ) {
+        if (history.size < 2) return@Canvas
+        val maxRtt = 200.0
+        val maxLoss = 100.0
+        val stepX = size.width / (history.size - 1)
+        fun path(selector: (tech.fengli.app.session.QualitySample) -> Double?, max: Double): Path {
+            val p = Path()
+            var started = false
+            history.forEachIndexed { index, sample ->
+                val value = selector(sample)
+                if (value == null) return@forEachIndexed
+                val x = index * stepX
+                val y = (size.height - (value.coerceIn(0.0, max) / max) * size.height).toFloat()
+                if (!started) {
+                    p.moveTo(x, y)
+                    started = true
+                } else {
+                    p.lineTo(x, y)
+                }
+            }
+            return p
+        }
+        drawPath(path({ it.rttMs }, maxRtt), color = primary, style = Stroke(width = 2f))
+        drawPath(path({ it.lossPermille }, maxLoss), color = error, style = Stroke(width = 1.5f))
+    }
+}
+
+@Composable
+private fun LastQualityCard(quality: QualityUi) {
+    val code = quality.diagCode?.let { DiagCode.fromWire(it) } ?: return
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text(
+                "上次投屏诊断：${code.title}",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                code.advice,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (quality.disconnectReason != null) {
+                Text(
+                    "结束原因：${quality.disconnectReason}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Text(
+                "可在「我的 → 诊断与日志」导出诊断包。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
