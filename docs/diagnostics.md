@@ -126,7 +126,7 @@ ZIP 由 `node:zlib` 自行实现（deflate/store + 中央目录），不新增�
 | 抖动 | `ReceiverStats.jitterMs` | `null` |
 | 丢包 | `ReceiverStats.lossPermille` | `null` |
 | 接收带宽 | `ReceiverStats.recvKbps` | `null` |
-| 发送带宽 / 目标码率 / 编码耗时 / 编码帧率 / 发送分片 / 重传 / 收到 NACK | 手机端 `sender.stats`（可选；当前 Android 端尚未发送） | `null` |
+| 发送带宽 / 目标码率 / 编码耗时 / 编码帧率 / 发送分片 / 重传 / 收到 NACK | 手机端 `sender.stats`（Android 每 2s 上报；`encodeMs` 无采样时字段缺席） | `null` |
 | 链路可用带宽 | 当前架构无法测量 | **永远不可用**（`not_supported`） |
 | 解码帧率 / 解码耗时 | WebCodecs `PlayerStats` | `null` |
 | 渲染耗时 | WebGL 纹理上传 + 绘制采样 | `null` |

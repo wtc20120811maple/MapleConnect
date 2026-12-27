@@ -202,7 +202,7 @@
 | 用例 | 步骤 | 期望 |
 | --- | --- | --- |
 | 指标齐全 | 开始投屏 10 秒 | 延迟/抖动/丢包/带宽/帧率/分辨率/解码/渲染/UDP/NACK/重连/网络类型均有值或「不可用」 |
-| 不可用语义 | 手机未发送 `sender.stats` | 编码耗时/目标码率/发送分片显示「不可用」，不显示 0 |
+| 不可用语义 | 模拟手机不发送 `sender.stats`（旧客户端/遥测断流） | 编码耗时/目标码率/发送分片显示「不可用」，不显示 0 |
 | 链路可用带宽 | 任意网络 | 固定「不可用」，不出现推测值 |
 | 历史趋势 | 观察 2 分钟 | 四条 sparkline 有数据；断开后停止更新 |
 | 异常提示 | 弱网（限速/丢包工具） | 顶部出现「网络异常：丢包/延迟…」，健康徽标变一般/较差 |
@@ -236,4 +236,4 @@
 - **诊断包**：一键导出规定目录；脱敏覆盖全部敏感项且 IP 默认掩码；支持本地保存、分享（定位文件）、复制摘要、可选 https 上传；日志自动轮转并限制大小；生成后自校验通过。
 - **安全边界**：`proto=1`；ECDSA/ECDH/AES-256-GCM/公钥固定/媒体面 token 未改动；所有新接口经 SessionGuard（本地 IPC 用 `authorizeLocal`，会话指令用 `authorize`）；旧 Android 客户端缺字段时按安全默认值运行。
 
-> 未完成/受限项：ClassIsland 插件与 Android 端无法在当前构建机编译验证（无 dotnet / 无 Android 设备）；`clipboard`、`cli` 能力为预留未实现；链路可用带宽不可测量；Android 侧 `sender.stats`、`perm.update`、`cast.abr_restore` 的消费逻辑需由 Android 角色补齐。
+> 未完成/受限项：ClassIsland 插件与 Android 端无法在当前构建机编译验证（无 dotnet / 无 Android 设备）；`clipboard`、`cli` 能力为预留未实现；链路可用带宽不可测量；Android 侧 `sender.stats`/`perm.update`/`cast.abr_restore` 以 android-impl.patch 为准，仍需真机联调。

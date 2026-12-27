@@ -157,7 +157,7 @@ Windows 只把它当作展示用能力标签，不参与任何安全判定。
 | --- | --- | --- | --- |
 | `perm.update` | Windows → 手机 | `{perm, permRequested?, grantId, reason:'operator_change'\|'revoked', effectiveAt}` | 旧客户端忽略；新客户端据此刷新 UI 并停止被撤销的能力 |
 | `cast.abr_restore` | Windows → 手机 | `{castId}` | 请求按既有 ABR 逻辑恢复分辨率/码率，不改算法参数 |
-| `sender.stats` | 手机 → Windows | `{castId?, fps?, kbps?, targetKbps?, encodeMs?, resends?, fragSent?}` | 可选遥测，用于质量面板"编码耗时/目标码率/发送分片"；缺失显示「不可用」 |
+| `sender.stats` | 手机 → Windows | `{castId, fps, kbps, targetKbps, encodeMs?, resends, nacksReceived, scalePercent, encoder, hardware, framesSent, fragSent}` | Android 每 2s 上报；`encodeMs` 无采样时缺席，缺失显示「不可用」 |
 
 `session.kick` 新增可选 `code`：`perm_revoked`、`code_revoked`、`security_violation`。
 
